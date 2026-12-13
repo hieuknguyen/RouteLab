@@ -1,0 +1,182 @@
+use super::*;
+use crate::model::{LocalProxy, Protocol, Proxy};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{timeout, Duration},
+};
+
+async fn fixture() -> (PathBuf, AppState, Uuid, u16) {
+    let root = std::env::temp_dir().join(format!("routelab-update-test-{}", Uuid::new_v4()));
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    let proxy_id = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let config = Config {
+        proxies: vec![Proxy {
+            id: proxy_id,
+            name: "offline fixture".into(),
+            protocol: Protocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: "".into(),
+            password: "".into(),
+        }],
+        local_proxies: vec![LocalProxy {
+            id,
+            name: "test bot".into(),
+            port,
+            proxy_id,
+        }],
+        ..Default::default()
+    };
+    let store = Store::open(&root).unwrap();
+    drop(reservation);
+    (root.clone(), AppState::new(root, store, config), id, port)
+}
+fn cleanup(root: PathBuf) {
+    std::fs::remove_file(root.join("routelab.sqlite3")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[tokio::test]
+async fn update_is_rejected_without_interrupting_an_active_bot_proxy() {
+    let (root, state, id, port) = fixture().await;
+    {
+        let mut data = state.data.lock().await;
+        let config = data.config.clone();
+        data.local_proxies.start(&config, id).await.unwrap();
+    }
+    assert!(state.prepare_update().await.is_err());
+    let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0; 2];
+    timeout(Duration::from_secs(3), socket.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reply,
+        [5, 0],
+        "A rejected install must leave the active proxy working"
+    );
+    state.data.lock().await.local_proxies.stop(id).await;
+    state.prepare_update().await.unwrap();
+    assert!(state.data.lock().await.ensure_available().is_err());
+    state.cancel_update().await;
+    assert!(state.data.lock().await.ensure_available().is_ok());
+    cleanup(root);
+}
+
+#[tokio::test]
+async fn only_one_install_can_reserve_the_idle_runtime_and_failure_unblocks_it() {
+    let (root, state, _, _) = fixture().await;
+    let (a, b) = tokio::join!(state.prepare_update(), state.prepare_update());
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(state.data.lock().await.ensure_available().is_err());
+    state.cancel_update().await;
+    state.data.lock().await.ensure_available().unwrap();
+    state.prepare_update().await.unwrap();
+    state.cancel_update().await;
+    cleanup(root);
+}
+
+#[tokio::test]
+async fn browser_rule_conflicts_leave_active_bot_relay_unchanged() {
+    let (root, state, id, port) = fixture().await;
+    {
+        let mut data = state.data.lock().await;
+        let config = data.config.clone();
+        data.local_proxies.start(&config, id).await.unwrap();
+        let mut candidate = config.clone();
+        candidate.rules.push(crate::model::Rule {
+            id: Uuid::new_v4(),
+            executable: "C:\\Apps\\chrome.exe".into(),
+            proxy_id: config.proxies[0].id,
+            enabled: true,
+            udp: false,
+        });
+        assert!(data.check_browser_rule_conflict(&candidate).is_err());
+        candidate.rules[0].enabled = false;
+        data.check_browser_rule_conflict(&candidate).unwrap();
+        candidate.rules[0].enabled = true;
+        candidate.rules[0].executable = "C:\\Apps\\another.exe".into();
+        data.check_browser_rule_conflict(&candidate).unwrap();
+        assert!(data.config.rules.is_empty());
+    }
+    let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0; 2];
+    timeout(Duration::from_secs(3), socket.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, [5, 0]);
+    state.data.lock().await.local_proxies.stop(id).await;
+    cleanup(root);
+}
+
+#[tokio::test]
+async fn engine_installation_reserves_runtime_and_failure_releases_it() {
+    let (root, state, _, _) = fixture().await;
+    assert!(state.engine_preparation_idle().await);
+    state.prepare_engine_install().await.unwrap();
+    assert!(!state.engine_preparation_idle().await);
+    assert!(state.data.lock().await.ensure_available().is_err());
+    assert!(state.prepare_update().await.is_err());
+    assert!(state.prepare_engine_install().await.is_err());
+    assert!(state.data.lock().await.config.engine_path.is_empty());
+    state.finish_engine_install(None).await.unwrap();
+    assert!(state.engine_preparation_idle().await);
+    state.data.lock().await.ensure_available().unwrap();
+    assert!(state.store.load().unwrap().engine_path.is_empty());
+    state.prepare_update().await.unwrap();
+    assert!(state.prepare_engine_install().await.is_err());
+    state.cancel_update().await;
+    state.prepare_engine_install().await.unwrap();
+    let engine = root.join("ProxiFyre.exe").to_string_lossy().into_owned();
+    state
+        .finish_engine_install(Some(engine.clone()))
+        .await
+        .unwrap();
+    assert_eq!(state.store.load().unwrap().engine_path, engine);
+    state.data.lock().await.ensure_available().unwrap();
+    state.data.lock().await.config.proxies[0].name.clear();
+    state.prepare_engine_install().await.unwrap();
+    assert!(state
+        .finish_engine_install(Some("not saved".into()))
+        .await
+        .is_err());
+    state.data.lock().await.ensure_available().unwrap();
+    assert_eq!(state.store.load().unwrap().engine_path, engine);
+    cleanup(root);
+}
+
+#[tokio::test]
+async fn rejected_engine_install_does_not_interrupt_an_active_bot_proxy() {
+    let (root, state, id, port) = fixture().await;
+    {
+        let mut data = state.data.lock().await;
+        let config = data.config.clone();
+        data.local_proxies.start(&config, id).await.unwrap();
+    }
+    assert!(!state.engine_preparation_idle().await);
+    assert!(state.prepare_engine_install().await.is_err());
+    let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0; 2];
+    timeout(Duration::from_secs(3), socket.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, [5, 0]);
+    assert!(!state.data.lock().await.installing_engine);
+    state.data.lock().await.local_proxies.stop(id).await;
+    cleanup(root);
+}

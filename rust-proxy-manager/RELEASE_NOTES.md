@@ -1,0 +1,44 @@
+RouteLab 0.1.7
+
+- Sửa trường hợp Edge/Chrome/Brave vẫn giữ kết nối trực tiếp trước khi bật engine: sau khi áp dụng proxy, tự làm mới riêng tiến trình NetworkService, giữ nguyên cửa sổ/tab.
+- Quy tắc trình duyệt chỉ TCP có quy tắc Windows Firewall tạm chặn UDP để QUIC không đi ngoài proxy. Không tự bật/tắt Firewall toàn hệ thống; báo lỗi nếu profile mạng đang dùng không cho thực thi bảo vệ.
+- Gỡ quy tắc UDP do RouteLab tạo khi dừng engine; journal lưu chính xác ID/program để tự dọn sau crash ở lần mở tiếp theo.
+- Kiểm tra truy cập Internet/IP qua proxy trước khi thay đổi quy tắc. Hiển thị IP kiểm tra và báo riêng nếu chưa làm mới được mạng trình duyệt; không coi process đang chạy là bằng chứng IP ứng dụng đã đổi.
+- Làm mới kết nối có thể gián đoạn tải xuống/tác vụ mạng. Sau khi áp dụng, tải lại trang kiểm tra IP. DNS hệ thống vẫn có thể đi trực tiếp; chưa có kill switch.
+
+Giữ các tính năng từ 0.1.6:
+
+- Mở RouteLab mặc định yêu cầu quyền Administrator qua UAC; không cần chọn Run as administrator.
+- Tự chuẩn bị engine/driver khi mở app, nhận diện bản đã cài và tự lưu đường dẫn. Tự thử lại khi lỗi tạm thời, tự tiếp tục sau khi khởi động lại Windows và mở app.
+- Bỏ lỗi chặn khi đã có app-config.json: tự sao lưu nguyên cấu hình, dùng cấu hình RouteLab trong phiên định tuyến và khôi phục khi dừng.
+- Tự chuyển giao engine/dịch vụ ProxiFyre có sẵn, khôi phục trạng thái trước đó khi dừng; Windows Job Object dừng child engine khi app chết.
+- Thêm journal/khóa file để tự phục hồi cấu hình sau crash, giữ lại chỉnh sửa đồng thời và ngăn hai phiên tranh cùng thư mục engine.
+- Bỏ bước nhập đường dẫn engine và xác nhận restart: chọn ứng dụng/proxy rồi áp dụng, app tự bật/restart engine khi cần.
+- Windows vẫn có thể yêu cầu chấp nhận UAC hoặc khởi động lại máy; không tắt UAC và không tự reboot.
+
+Giữ các tính năng từ 0.1.5:
+
+- Thêm Tải và cài engine trong Cài đặt engine và Ứng dụng đang mở.
+- Tự tải bộ cài ProxiFyre 2.10.0 x64 chính thức, kiểm tra kích thước/SHA-256 trước khi gọi UAC; bộ cài xử lý driver Windows Packet Filter và Visual C++ còn thiếu.
+- Hiển thị trạng thái môi trường, tiến độ tải, lỗi, đường dẫn log và yêu cầu khởi động lại Windows; không tự reboot.
+- Sau khi xác nhận engine/driver sẵn sàng, tự lưu đường dẫn. Có thể dùng engine đã cài mà không tải lại.
+- Khóa thao tác proxy/cập nhật trong lúc cài; bảo toàn cấu hình ProxiFyre có sẵn và xử lý hủy UAC để thử lại.
+- Cài tự động hỗ trợ Windows x64 Intel/AMD; .NET Framework 4.7.2 trở lên cần có sẵn. Áp dụng quy tắc vẫn cần RouteLab chạy với quyền Administrator.
+
+Giữ các tính năng từ 0.1.4:
+
+- Thêm Ứng dụng đang mở: tìm theo tên cửa sổ, PID và đường dẫn EXE, chọn proxy rồi áp dụng.
+- Xác minh PID, thời điểm khởi chạy và đường dẫn trước khi áp dụng; báo lỗi khi ứng dụng đã thoát hoặc thay đổi.
+- Đổi proxy TCP cho quy tắc đang chạy qua relay ổn định, không khởi động lại engine; ngắt tunnel cũ của riêng quy tắc đó.
+- Thêm quy tắc khi engine chạy cần cho phép khởi động lại; thử khôi phục cấu hình cũ nếu khởi chạy thất bại.
+- Cho phép quy tắc engine cho Chrome/Edge/Brave; chặn dùng đồng thời với Browser profiles/Proxy cho bot để tránh định tuyến kép.
+- Cần ProxiFyre, Windows Packet Filter và quyền Administrator. Phạm vi là mọi tiến trình cùng EXE, không tách từng PID/profile. Chỉ TCP; UDP/QUIC và DNS có thể đi trực tiếp. Kết nối trực tiếp có sẵn cần mở lại trong ứng dụng.
+
+Giữ các tính năng từ 0.1.3:
+
+- Tự kiểm tra GitHub Releases khi mở app và mỗi 6 giờ, kể cả khi chạy nền.
+- Tải bản mới trong nền và xác minh chữ ký trước khi cho phép cài.
+- Cập nhật và mở lại ngay trong ứng dụng; giữ dữ liệu cấu hình đã lưu.
+- Chặn cài khi còn cổng proxy, browser profile hoặc engine hoạt động.
+- Chuẩn hóa bản chạy trực tiếp để luôn dùng giao diện đóng gói, không phụ thuộc server phát triển.
+- Sau khi cập nhật, nhập lại mật khẩu proxy và bật lại các cổng để tiếp tục dùng bot.

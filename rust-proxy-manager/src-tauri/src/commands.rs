@@ -1,0 +1,446 @@
+use crate::{
+    applications::{self, ApplicationList, ProcessIdentity},
+    browser::Browser,
+    local_proxy::LocalProxies,
+    model::{is_browser, Config},
+    proxy::checker::{self, Check},
+    routing::Engine,
+    store::Store,
+};
+use serde::Serialize;
+use std::{collections::HashMap, path::PathBuf};
+use tauri::State;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod tests;
+pub struct AppState {
+    root: PathBuf,
+    store: Store,
+    data: Mutex<Data>,
+}
+struct Data {
+    config: Config,
+    browsers: HashMap<Uuid, Browser>,
+    engine: Option<Engine>,
+    local_proxies: LocalProxies,
+    updating: bool,
+    installing_engine: bool,
+}
+impl AppState {
+    pub async fn prepare_update(&self) -> Result<(), String> {
+        let mut data = self.data.lock().await;
+        data.refresh();
+        data.ensure_available()?;
+        if data.updating {
+            return Err("Đang cài cập nhật".into());
+        }
+        if !data.local_proxies.active().is_empty()
+            || !data.browsers.is_empty()
+            || data.engine.is_some()
+        {
+            return Err(
+                "Dừng tất cả cổng proxy cho bot, browser profile và engine trước khi cài cập nhật"
+                    .into(),
+            );
+        }
+        data.updating = true;
+        Ok(())
+    }
+    pub async fn cancel_update(&self) {
+        self.data.lock().await.updating = false;
+    }
+    pub async fn prepare_engine_install(&self) -> Result<(), String> {
+        let mut data = self.data.lock().await;
+        data.ensure_available()?;
+        data.refresh();
+        if data.engine.is_some()
+            || !data.browsers.is_empty()
+            || !data.local_proxies.active().is_empty()
+        {
+            return Err(
+                "Dừng engine, Browser profiles và Proxy cho bot trước khi cài engine".into(),
+            );
+        }
+        data.installing_engine = true;
+        Ok(())
+    }
+    pub async fn engine_preparation_idle(&self) -> bool {
+        let mut data = self.data.lock().await;
+        data.refresh();
+        !data.updating
+            && !data.installing_engine
+            && data.engine.is_none()
+            && data.browsers.is_empty()
+            && data.local_proxies.active().is_empty()
+    }
+    pub async fn finish_engine_install(&self, path: Option<String>) -> Result<(), String> {
+        let mut data = self.data.lock().await;
+        let result = if let Some(path) = path {
+            let mut next = data.config.clone();
+            next.engine_path = path;
+            self.store.save(&next).map(|()| {
+                data.config = next;
+            })
+        } else {
+            Ok(())
+        };
+        data.installing_engine = false;
+        result
+    }
+    pub async fn shutdown(&self) {
+        let mut data = self.data.lock().await;
+        // Hiding the window never enters this path. Actual exit releases relays
+        // and stops the managed engine (including its temporary config file).
+        data.local_proxies = LocalProxies::default();
+        data.browsers.clear();
+        data.engine.take();
+    }
+    pub fn new(root: PathBuf, store: Store, config: Config) -> Self {
+        Self {
+            root,
+            store,
+            data: Mutex::new(Data {
+                config,
+                browsers: HashMap::new(),
+                engine: None,
+                local_proxies: LocalProxies::default(),
+                updating: false,
+                installing_engine: false,
+            }),
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct Running {
+    id: Uuid,
+    pid: u32,
+    port: u16,
+}
+#[derive(Serialize)]
+pub struct Snapshot {
+    config: Config,
+    running: Vec<Running>,
+    engine_running: bool,
+    engine_error: Option<String>,
+    local_running: Vec<Uuid>,
+}
+impl Data {
+    fn browser_routing_active(&self) -> bool {
+        self.engine.is_some()
+            && self
+                .config
+                .rules
+                .iter()
+                .any(|r| r.enabled && is_browser(&r.executable))
+    }
+    fn check_browser_rule_conflict(&mut self, config: &Config) -> Result<(), String> {
+        if config
+            .rules
+            .iter()
+            .any(|r| r.enabled && is_browser(&r.executable))
+            && (!self.browsers.is_empty() || !self.local_proxies.active().is_empty())
+        {
+            return Err("Dừng Browser profiles và Proxy cho bot trước khi định tuyến Chrome/Edge/Brave qua engine".into());
+        }
+        Ok(())
+    }
+    fn ensure_available(&self) -> Result<(), String> {
+        if self.installing_engine {
+            Err("Đang tải/cài engine; chờ hoàn tất trước khi sửa cấu hình hoặc khởi chạy".into())
+        } else if self.updating {
+            Err("Đang cài cập nhật, không thể khởi chạy hoặc sửa cấu hình".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn refresh(&mut self) -> Option<String> {
+        self.local_proxies.active();
+        self.browsers.retain(|_, b| b.alive());
+        if self.engine.as_mut().is_some_and(|e| !e.alive()) {
+            self.engine.take();
+            return Some("Engine đã thoát. Kiểm tra quyền Administrator, driver và log. Lưu lượng có thể đi trực tiếp.".into());
+        }
+        None
+    }
+    fn snapshot(&mut self) -> Snapshot {
+        let engine_error = self.refresh();
+        Snapshot {
+            config: self.config.clone(),
+            running: self
+                .browsers
+                .iter()
+                .map(|(id, b)| Running {
+                    id: *id,
+                    pid: b.child.id(),
+                    port: b.relay.addr.port(),
+                })
+                .collect(),
+            engine_running: self.engine.is_some(),
+            engine_error,
+            local_running: self.local_proxies.active(),
+        }
+    }
+}
+#[tauri::command]
+pub async fn snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    Ok(state.data.lock().await.snapshot())
+}
+
+#[derive(Serialize)]
+pub struct ApplicationProxyResult {
+    snapshot: Snapshot,
+    message: String,
+    warning: Option<String>,
+}
+
+async fn applied_result(
+    data: &mut Data,
+    executable: &str,
+    ip: &str,
+    base: &str,
+) -> ApplicationProxyResult {
+    let mut warning = None;
+    let network = if is_browser(executable) {
+        match crate::browser_network::reconnect(executable).await {
+            Ok(count) if count > 0 => " Đã làm mới kết nối mạng trình duyệt, giữ nguyên cửa sổ và tab. UDP/QUIC bị chặn trong phiên TCP này.",
+            Ok(_) => " Chưa thấy tiến trình mạng trình duyệt cần làm mới; quy tắc sẽ bắt các kết nối TCP mới.",
+            Err(error) => { warning = Some(format!("Proxy đã cấu hình, nhưng chưa làm mới được kết nối trình duyệt: {error}")); "" },
+        }
+    } else {
+        ""
+    };
+    ApplicationProxyResult { snapshot: data.snapshot(), message: format!("{base} IP kiểm tra qua proxy: {ip}.{network} Tải lại trang kiểm tra IP để xem kết quả của trình duyệt; IP qua proxy kiểm tra không thay thế xác minh trong ứng dụng."), warning }
+}
+
+#[tauri::command]
+pub async fn running_applications() -> Result<ApplicationList, String> {
+    tauri::async_runtime::spawn_blocking(applications::list)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+async fn start_checked_engine(config: &Config) -> Result<Engine, String> {
+    let mut engine = Engine::start(config).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    if !engine.alive() {
+        return Err(
+            "Engine đã thoát. Kiểm tra quyền Administrator, Windows Packet Filter và log ProxiFyre"
+                .into(),
+        );
+    }
+    Ok(engine)
+}
+
+async fn restore_engine(
+    data: &mut Data,
+    previous: &Config,
+    was_running: bool,
+    error: String,
+) -> String {
+    if !was_running {
+        return error;
+    }
+    match start_checked_engine(previous).await {
+        Ok(engine) => { data.engine = Some(engine); format!("{error}. Đã khôi phục engine với cấu hình cũ.") }
+        Err(rollback) => format!("{error}. Không khôi phục được engine: {rollback}. Hãy kiểm tra engine trước khi dùng ứng dụng."),
+    }
+}
+
+#[tauri::command]
+pub async fn apply_application_proxy(
+    application: ProcessIdentity,
+    proxy_id: Uuid,
+    allow_restart: bool,
+    state: State<'_, AppState>,
+) -> Result<ApplicationProxyResult, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    data.refresh();
+    let selected = applications::verify_selection(&application)?;
+    if !applications::elevated() {
+        return Err("Mở RouteLab bằng Run as administrator để áp dụng định tuyến ứng dụng".into());
+    }
+    let previous = data.config.clone();
+    let (candidate, rule_id) = crate::app_routing::plan(&previous, &selected.executable, proxy_id)?;
+    data.check_browser_rule_conflict(&candidate)?;
+    Engine::validate_start(&candidate)?;
+    // A process/relay being alive does not establish Internet reachability.
+    // Reject a bad upstream before changing the current working route.
+    let checked = checker::check(candidate.proxy(proxy_id)?.clone()).await?;
+    if data
+        .engine
+        .as_ref()
+        .is_some_and(|engine| engine.can_switch_tcp(rule_id))
+    {
+        // Persist first. With the runtime lock held, the validated relay cannot
+        // be removed between this check and the infallible upstream replacement.
+        state.store.save(&candidate)?;
+        data.engine
+            .as_ref()
+            .unwrap()
+            .switch_tcp(rule_id, candidate.proxy(proxy_id)?.clone());
+        data.config = candidate;
+        return Ok(applied_result(
+            &mut data,
+            &selected.executable,
+            &checked.ip,
+            "Đã cấu hình proxy TCP mà không khởi động lại engine.",
+        )
+        .await);
+    }
+    let was_running = data.engine.is_some();
+    if was_running && !allow_restart {
+        return Err("Cần khởi động lại engine để thêm hoặc thay đổi quy tắc này. Chọn cho phép khởi động lại rồi thử lại.".into());
+    }
+    // Validate the identity again immediately before changing routing state.
+    applications::verify_selection(&selected)?;
+    if let Some(mut old) = data.engine.take() {
+        if let Err(error) = old.stop() {
+            data.engine = Some(old);
+            return Err(error);
+        }
+    }
+    let mut engine = match start_checked_engine(&candidate).await {
+        Ok(engine) => engine,
+        Err(error) => return Err(restore_engine(&mut data, &previous, was_running, error).await),
+    };
+    if let Err(error) = state.store.save(&candidate) {
+        if let Err(cleanup) = engine.stop() {
+            drop(engine);
+            return Err(format!("{error}. Không dừng được engine mới: {cleanup}. Kiểm tra ProxiFyre trước khi tiếp tục."));
+        }
+        drop(engine);
+        return Err(restore_engine(&mut data, &previous, was_running, error).await);
+    }
+    data.engine = Some(engine);
+    data.config = candidate;
+    Ok(applied_result(
+        &mut data,
+        &selected.executable,
+        &checked.ip,
+        "Đã khởi chạy engine với quy tắc TCP mới.",
+    )
+    .await)
+}
+#[tauri::command]
+pub async fn save_config(
+    mut config: Config,
+    state: State<'_, AppState>,
+) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    data.refresh();
+    if !data.browsers.is_empty() || data.engine.is_some() {
+        return Err("Dừng profile và engine trước khi sửa cấu hình".into());
+    }
+    // Keep session-only password when submitting unrelated edits.
+    for p in &mut config.proxies {
+        if p.password.is_empty() && !p.username.is_empty() {
+            if let Some(old) = data.config.proxies.iter().find(|o| {
+                o.id == p.id
+                    && o.username == p.username
+                    && o.host == p.host
+                    && o.port == p.port
+                    && o.protocol == p.protocol
+            }) {
+                p.password = old.password.clone();
+            }
+        }
+    }
+    config.validate()?;
+    data.local_proxies.validate_change(&config)?;
+    state.store.save(&config)?;
+    data.local_proxies.apply_config(&config);
+    data.config = config;
+    Ok(data.snapshot())
+}
+#[tauri::command]
+pub async fn check_proxy(id: Uuid, state: State<'_, AppState>) -> Result<Check, String> {
+    let proxy = {
+        let data = state.data.lock().await;
+        data.ensure_available()?;
+        data.config.proxy(id)?.clone()
+    };
+    checker::check(proxy).await
+}
+#[tauri::command]
+pub async fn start_local_proxy(id: Uuid, state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    data.refresh();
+    if data.browser_routing_active() {
+        return Err("Dừng engine đang định tuyến trình duyệt trước khi bật Proxy cho bot".into());
+    }
+    let config = data.config.clone();
+    data.local_proxies.start(&config, id).await?;
+    Ok(data.snapshot())
+}
+#[tauri::command]
+pub async fn stop_local_proxy(id: Uuid, state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.local_proxies.stop(id).await;
+    Ok(data.snapshot())
+}
+#[tauri::command]
+pub async fn start_profile(id: Uuid, state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    data.refresh();
+    if data.browser_routing_active() {
+        return Err("Dừng engine đang định tuyến trình duyệt trước khi mở Browser profile".into());
+    }
+    if data.browsers.contains_key(&id) {
+        return Err("Profile đang chạy".into());
+    }
+    let p = data
+        .config
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or("Profile không tồn tại")?;
+    let proxy = data.config.proxy(p.proxy_id)?.clone();
+    let b = Browser::start(&p, proxy, &state.root).await?;
+    data.browsers.insert(id, b);
+    Ok(data.snapshot())
+}
+#[tauri::command]
+pub async fn stop_profile(id: Uuid, state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut d = state.data.lock().await;
+    if let Some(b) = d.browsers.get_mut(&id) {
+        b.stop()?;
+    }
+    d.browsers.remove(&id);
+    Ok(d.snapshot())
+}
+#[tauri::command]
+pub async fn start_engine(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut d = state.data.lock().await;
+    d.ensure_available()?;
+    d.refresh();
+    let config = d.config.clone();
+    d.check_browser_rule_conflict(&config)?;
+    if d.engine.is_some() {
+        return Err("Engine đang chạy".into());
+    }
+    let engine = Engine::start(&d.config).await?;
+    d.engine = Some(engine);
+    // Detect immediate launch failure rather than claiming packets are routed.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let s = d.snapshot();
+    if !s.engine_running {
+        return Err(s.engine_error.unwrap_or("Engine đã thoát".into()));
+    }
+    Ok(s)
+}
+#[tauri::command]
+pub async fn stop_engine(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut d = state.data.lock().await;
+    if let Some(e) = d.engine.as_mut() {
+        e.stop()?;
+    }
+    d.engine.take();
+    Ok(d.snapshot())
+}
