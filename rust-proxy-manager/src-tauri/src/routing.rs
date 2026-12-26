@@ -87,6 +87,29 @@ pub struct Engine {
     browser_network: Option<BrowserNetwork>,
 }
 impl Engine {
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_process() -> Self {
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        Self {
+            browser_ipv6: HashSet::new(),
+            child,
+            config: None,
+            relays: HashMap::new(),
+            handover: None,
+            job: None,
+            browser_network: None,
+        }
+    }
     pub fn relay_stats(&self) -> HashMap<Uuid, crate::proxy::relay::RelayStats> {
         self.relays
             .iter()
@@ -263,7 +286,7 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::proxy::upstream;
-    use std::{os::windows::process::CommandExt, process::Command, time::Duration};
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -382,26 +405,10 @@ mod tests {
         let second = Relay::start(a.proxy.clone()).await.unwrap();
         let first_addr = first.addr;
         // A harmless owned child stands in for the engine. No driver is invoked.
-        let child = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 60",
-            ])
-            .creation_flags(0x08000000)
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let mut engine = Engine {
-            browser_ipv6: HashSet::from([ids[1]]),
-            child,
-            config: None,
-            relays: HashMap::from([(ids[0], first), (ids[1], second)]),
-            handover: None,
-            job: None,
-            browser_network: None,
-        };
+        let mut engine = Engine::test_process();
+        let pid = engine.child.id();
+        engine.browser_ipv6.insert(ids[1]);
+        engine.relays = HashMap::from([(ids[0], first), (ids[1], second)]);
         let mut changed = connect(&engine.relays[&ids[0]]).await;
         let mut unchanged = connect(&engine.relays[&ids[1]]).await;
         assert_eq!(byte(&mut changed).await, b'A');

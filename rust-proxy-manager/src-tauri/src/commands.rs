@@ -2,7 +2,7 @@ use crate::{
     applications::{self, ApplicationList, ProcessIdentity},
     browser::Browser,
     local_proxy::LocalProxies,
-    model::{is_browser, Config},
+    model::{is_browser, Config, Rule},
     proxy::checker::{self, Check},
     routing::Engine,
     store::Store,
@@ -286,8 +286,8 @@ pub async fn apply_application_proxy(
     if !applications::elevated() {
         return Err("Mở RouteLab bằng Run as administrator để áp dụng định tuyến ứng dụng".into());
     }
-    let previous = data.config.clone();
-    let (candidate, rule_id) = crate::app_routing::plan(&previous, &selected.executable, proxy_id)?;
+    let (candidate, rule_id) =
+        crate::app_routing::plan(&data.config, &selected.executable, proxy_id)?;
     data.check_browser_rule_conflict(&candidate)?;
     Engine::validate_start(&candidate)?;
     // A process/relay being alive does not establish Internet reachability.
@@ -332,26 +332,14 @@ pub async fn apply_application_proxy(
     } else {
         browser_ipv6.remove(&rule_id);
     }
-    if let Some(mut old) = data.engine.take() {
-        if let Err(error) = old.stop() {
-            data.engine = Some(old);
-            return Err(error);
-        }
-    }
-    let mut engine = match start_checked_engine(&candidate, browser_ipv6).await {
-        Ok(engine) => engine,
-        Err(error) => return Err(restore_engine(&mut data, &previous, old_ipv6, error).await),
-    };
-    if let Err(error) = state.store.save(&candidate) {
-        if let Err(cleanup) = engine.stop() {
-            drop(engine);
-            return Err(format!("{error}. Không dừng được engine mới: {cleanup}. Kiểm tra ProxiFyre trước khi tiếp tục."));
-        }
-        drop(engine);
-        return Err(restore_engine(&mut data, &previous, old_ipv6, error).await);
-    }
-    data.engine = Some(engine);
-    data.config = candidate;
+    replace_routes(
+        &mut data,
+        &state.store,
+        candidate,
+        old_ipv6,
+        Some(browser_ipv6),
+    )
+    .await?;
     Ok(applied_result(
         &mut data,
         &selected.executable,
@@ -359,6 +347,97 @@ pub async fn apply_application_proxy(
         "Đã khởi chạy engine với quy tắc TCP mới.",
     )
     .await)
+}
+
+// None means that the last active rule was removed. Never launch an empty engine.
+async fn replace_routes(
+    data: &mut Data,
+    store: &Store,
+    candidate: Config,
+    old_ipv6: Option<HashSet<Uuid>>,
+    next_ipv6: Option<HashSet<Uuid>>,
+) -> Result<(), String> {
+    let previous = data.config.clone();
+    if let Some(mut old) = data.engine.take() {
+        if let Err(error) = old.stop() {
+            data.engine = Some(old);
+            return Err(error);
+        }
+    }
+    let mut engine = match next_ipv6 {
+        Some(ipv6) => match start_checked_engine(&candidate, ipv6).await {
+            Ok(engine) => Some(engine),
+            Err(error) => return Err(restore_engine(data, &previous, old_ipv6, error).await),
+        },
+        None => None,
+    };
+    if let Err(error) = store.save(&candidate) {
+        if let Some(mut running) = engine.take() {
+            if let Err(cleanup) = running.stop() {
+                return Err(format!("{error}. Không dừng được engine mới: {cleanup}. Kiểm tra ProxiFyre trước khi tiếp tục."));
+            }
+        }
+        return Err(restore_engine(data, &previous, old_ipv6, error).await);
+    }
+    data.engine = engine;
+    data.config = candidate;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_application_proxy(
+    rule: Rule,
+    state: State<'_, AppState>,
+) -> Result<Snapshot, String> {
+    remove_rule(&state, rule).await
+}
+
+async fn remove_rule(state: &AppState, rule: Rule) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    let prior_error = data.refresh();
+    let mut candidate = data.config.clone();
+    let index = candidate
+        .rules
+        .iter()
+        .position(|r| r == &rule)
+        .ok_or("Quy tắc đã thay đổi hoặc đã được xóa. Hãy kiểm tra lại danh sách.")?;
+    candidate.rules.remove(index);
+    candidate.validate()?;
+    if !rule.enabled || data.engine.is_none() {
+        state.store.save(&candidate)?;
+        data.config = candidate;
+        let mut snapshot = data.snapshot();
+        snapshot.engine_error = snapshot.engine_error.or(prior_error);
+        return Ok(snapshot);
+    }
+
+    let old_ipv6 = data.engine.as_ref().map(|e| e.browser_ipv6.clone());
+    let next_ipv6 = if candidate.rules.iter().any(|r| r.enabled) {
+        Engine::validate_start(&candidate)?;
+        let mut verified = old_ipv6.clone().unwrap_or_default();
+        verified.remove(&rule.id);
+        Some(verified)
+    } else {
+        None
+    };
+    replace_routes(&mut data, &state.store, candidate, old_ipv6, next_ipv6).await?;
+
+    // Refresh only browsers affected by the transition, including ones that
+    // could have opened direct connections while the engine was restarting.
+    let mut warnings = Vec::new();
+    for app in std::iter::once(&rule).chain(data.config.rules.iter().filter(|r| r.enabled)) {
+        if is_browser(&app.executable) {
+            if let Err(error) = crate::browser_network::reconnect(&app.executable).await {
+                warnings.push(error);
+            }
+        }
+    }
+    let mut snapshot = data.snapshot();
+    if !warnings.is_empty() && snapshot.engine_error.is_none() {
+        snapshot.engine_error = Some(format!("Đã gỡ quy tắc. {}", warnings.join(" ")));
+    }
+    Ok(snapshot)
 }
 #[tauri::command]
 pub async fn save_config(

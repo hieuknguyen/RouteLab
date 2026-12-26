@@ -48,6 +48,7 @@ pub fn run() {
             engine_setup::install_engine,
             commands::running_applications,
             commands::apply_application_proxy,
+            commands::remove_application_proxy,
             commands::save_config,
             commands::check_proxy,
             commands::start_local_proxy,

@@ -67,6 +67,7 @@ aside {
   position: sticky;
   top: 0;
   height: 100vh;
+  overflow-y: auto;
 }
 .brand {
   display: flex;
@@ -122,13 +123,16 @@ aside {
 }
 .aside-bottom {
   margin-top: auto;
-  padding: 12px;
+  padding: 14px 8px 0;
+  border-top: 1px solid #31495d;
   font-size: 12px;
 }
 .aside-bottom small {
   display: block;
   margin-top: 10px;
-  color: #8ca4b5;
+  color: #a5bccc;
+  font-size: 11px;
+  line-height: 1.45;
 }
 .dot {
   display: inline-block;
@@ -443,23 +447,35 @@ footer {
   font-size: 13px;
 }
 .update-panel {
+  margin-top: 8px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.update-version {
   display: flex;
-  align-items: flex-start;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 16px;
-  padding: 18px;
-  margin-top: 20px;
-  border: 1px solid #dce4ec;
-  border-radius: 10px;
-  background: white;
+  gap: 2px 6px;
+  color: #adc5d7;
+  font-size: 11px;
 }
-.update-panel > div:first-child { flex: 1; min-width: 200px; }
-.update-panel p { margin: 7px 0; color: #526a7e; font-size: 13px; }
-.update-panel small { color: #687b8d; font-size: 12px; }
-.update-panel progress { width: 100%; margin: 8px 0; }
-.update-panel .update-error { color: #a12c24; overflow-wrap: anywhere; }
-.update-panel summary { cursor: pointer; color: #087d96; margin: 8px 0; }
+.update-version span:last-child { color: #85dedf; }
+.update-panel button {
+  width: 100%;
+  margin-top: 9px;
+  padding: 8px 4px;
+  white-space: normal;
+}
+.update-panel button:not(.primary) {
+  background: #1e4057;
+  border-color: #40677e;
+  color: #e0f5fa;
+}
+.update-panel button:not(.primary):hover:not(:disabled) { background: #29536c; }
+.update-panel p { margin: 6px 0; }
+.update-panel progress { width: 100%; margin-top: 8px; accent-color: #5ee0ae; }
+.update-panel .update-error { color: #ffbdb6; max-height: 90px; overflow: auto; }
+.update-panel summary { cursor: pointer; color: #85dedf; margin-top: 7px; }
 .release-notes { white-space: pre-wrap; max-height: 180px; overflow: auto; }
 .bot-note {
   margin: 18px 20px;
@@ -499,6 +515,11 @@ footer {
     display: none;
   }
 }
+@media (max-height: 670px) {
+  aside { padding-block: 14px; }
+  .brand { margin-bottom: 18px; }
+  .nav { padding-block: 7px; }
+}
 @media (max-width: 620px) {
   .shell {
     display: block;
@@ -511,8 +532,7 @@ footer {
   .brand {
     margin: 0 0 8px;
   }
-  .nav-label,
-  .aside-bottom {
+  .nav-label {
     display: none;
   }
   .nav {

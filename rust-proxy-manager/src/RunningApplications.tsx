@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import type { ApplicationList, ProcessIdentity, RunningApplication, Snapshot } from "./types";
+import type { ApplicationList, ProcessIdentity, Rule, RunningApplication, Snapshot } from "./types";
 
 const samePath = (a: string, b: string) => a.replaceAll("/", "\\").toLowerCase() === b.replaceAll("/", "\\").toLowerCase();
 const key = (app: ProcessIdentity) => `${app.pid}:${app.created_at}`;
@@ -23,9 +23,10 @@ function BrowserCheck() {
   </>;
 }
 
-export function RunningApplications({ snapshot, busy, apply }: {
+export function RunningApplications({ snapshot, busy, apply, removeProxy }: {
   snapshot: Snapshot;
   busy: boolean;
+  removeProxy: (rule: Rule) => void;
   apply: (app: ProcessIdentity, proxyId: string, restart: boolean) => Promise<string | undefined>;
 }) {
   const [list, setList] = useState<ApplicationList | null>(null);
@@ -100,15 +101,18 @@ export function RunningApplications({ snapshot, busy, apply }: {
       <div className="app-target">
         <h3>{selected ? selected.name : "Chưa chọn ứng dụng"}</h3>
         {selected && <><p>PID {selected.pid} · {selected.window_titles.join(" · ")}</p><p className="path">{selected.executable}</p>
-          <p>{snapshot.engine_running && rule?.enabled ? `Quy tắc đang bật: ${currentProxy?.name ?? "—"}` : rule ? `Quy tắc đã lưu: ${currentProxy?.name ?? "—"}` : "Chưa có quy tắc cho EXE này."}</p></>}
+          <p>{snapshot.engine_running && rule?.enabled ? `Quy tắc đang bật: ${currentProxy?.name ?? "—"}` : rule ? `Quy tắc đã lưu: ${currentProxy?.name ?? "—"}` : "Không có quy tắc RouteLab cho ứng dụng này."}</p></>}
         <label>Proxy muốn dùng<select value={proxyId} disabled={busy || !selected} onChange={e => { setProxyId(e.target.value); setMessage(""); }}>
           <option value="">Chọn proxy</option>{config.proxies.map(p => <option key={p.id} value={p.id}>{p.name} · {p.host}:{p.port}</option>)}
         </select></label>
         {!config.proxies.length && <p>Thêm proxy trong Danh sách proxy trước.</p>}
         {rule?.udp && <p>Áp dụng tại đây sẽ chuyển quy tắc này từ TCP + UDP sang chỉ TCP.</p>}
-        <button className="primary" disabled={busy || loading || !selected || !chosenProxy || !list?.elevated || !config.engine_path} onClick={() => void submit()}>{busy ? "Đang áp dụng…" : "Áp dụng proxy cho ứng dụng"}</button>
+        <div className="actions">
+          <button className="primary" disabled={busy || loading || !selected || !chosenProxy || !list?.elevated || !config.engine_path} onClick={() => void submit()}>{busy ? "Đang xử lý…" : "Áp dụng proxy cho ứng dụng"}</button>
+          {rule && <button disabled={busy || loading} onClick={() => removeProxy(rule)}>{snapshot.engine_running && rule.enabled ? "Dùng IP mặc định" : "Xóa quy tắc"}</button>}
+        </div>
         <p className="app-hint">RouteLab kiểm tra proxy trước khi áp dụng. Khi đổi proxy trình duyệt, các kết nối mạng cũ được làm mới tự động; tải xuống hoặc tác vụ mạng đang chạy có thể bị gián đoạn. Tải lại trang kiểm tra IP sau khi hoàn tất. Dừng engine sẽ gỡ quy tắc UDP tạm.</p>
-        {snapshot.engine_running && message && <div className="app-success" role="status">{message}</div>}
+        {snapshot.engine_running && rule && message && <div className="app-success" role="status">{message}</div>}
         {stats && selected && <>
           <p><b>{stats.connected > 0 ? `${stats.connected} kết nối TCP đã mở qua proxy ${currentProxy?.name ?? ""}.` : "Chưa ghi nhận kết nối TCP nào qua proxy của ứng dụng này."}</b> {stats.failed > 0 && `${stats.failed} lần kết nối thất bại.`}</p>
           {rule && /^(chrome|msedge|brave)\.exe$/i.test(selected.name) && <>

@@ -27,7 +27,7 @@ pub struct Profile {
     pub executable: String,
     pub proxy_id: Uuid,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
     pub id: Uuid,
     pub executable: String,

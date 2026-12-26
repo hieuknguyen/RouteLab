@@ -1,3 +1,10 @@
+RouteLab 0.1.12
+
+- Chọn Dùng IP mặc định trong Ứng dụng đang mở hoặc Định tuyến ứng dụng để gỡ quy tắc của một ứng dụng, giữ lại proxy đã lưu.
+- RouteLab tự dừng engine khi gỡ quy tắc cuối đang bật. Nếu còn quy tắc hoạt động, RouteLab khởi động lại engine và kết nối có thể tạm thời đi trực tiếp.
+- Khi engine đã dừng, bạn có thể xóa quy tắc đã lưu mà không cần bật lại engine.
+- Chuyển phần cập nhật xuống cuối thanh bên trái. Bạn có thể kiểm tra và cài bản mới tại đây từ mọi tab.
+
 RouteLab 0.1.11
 
 - Sửa lỗi báo đang dùng bản mới nhất khi bộ nhớ đệm vẫn trỏ đến bản GitHub cũ. Mỗi lần kiểm tra tự động hoặc bấm Kiểm tra cập nhật đều yêu cầu thông tin mới.

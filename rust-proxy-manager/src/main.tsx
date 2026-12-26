@@ -3,9 +3,9 @@ import { createRoot } from "react-dom/client";
 import { api } from "./api";
 import type { Proxy, Profile, Rule, Config, Snapshot, Check, LocalProxy, ProcessIdentity, EngineSetupStatus } from "./types";
 import { BotProxies, BotProxyFields } from "./BotProxies";
-import { Updater } from "./Updater";
 import { RunningApplications } from "./RunningApplications";
 import { EngineSetup, engineSetupActive } from "./EngineSetup";
+import { Updater } from "./Updater";
 import "./style.css";
 type Tab = "profiles" | "proxies" | "local_proxies" | "applications" | "rules" | "settings";
 type Edit =
@@ -166,7 +166,18 @@ function App() {
     if (edit.kind === "rules")
       void save({ ...cfg, rules: upsert(cfg.rules, edit.value) }, true);
   }
-  function remove(kind: "proxies" | "profiles" | "rules" | "local_proxies", id: string) {
+  function removeApplicationProxy(rule: Rule) {
+    if (busy) return;
+    const active = snapshot?.engine_running && rule.enabled;
+    const otherActive = cfg.rules.some(r => r.enabled && r.id !== rule.id);
+    const impact = !active ? "Chỉ xóa quy tắc đã lưu." : otherActive
+      ? "RouteLab sẽ khởi động lại engine. Các ứng dụng khác có thể bị gián đoạn hoặc kết nối trực tiếp trong lúc chuyển."
+      : "Đây là quy tắc cuối đang bật. RouteLab sẽ tự dừng engine.";
+    if (window.confirm(`Gỡ proxy RouteLab cho mọi cửa sổ của ${rule.executable}?\n\n${impact} Proxy vẫn còn trong danh sách.`)) {
+      void act(() => api.removeApplicationProxy(rule));
+    }
+  }
+  function remove(kind: "proxies" | "profiles" | "local_proxies", id: string) {
     if (
       !window.confirm(
         "Xóa cấu hình đã chọn? Dữ liệu Chrome trên ổ đĩa sẽ được giữ lại.",
@@ -226,8 +237,8 @@ function App() {
           {snapshot?.engine_running
             ? "Engine process đang chạy"
             : "Engine đã dừng"}
-          <small>Windows · v0.1.11</small>
-          <small>Bấm X để chạy nền. Mở lại hoặc thoát hẳn từ biểu tượng ở khay hệ thống.</small>
+          <Updater active={!snapshot || busy || locked || !!snapshot.local_running.length} />
+          <small>Bấm X để chạy nền. Mở lại hoặc thoát từ khay hệ thống.</small>
         </div>
       </aside>
       <main>
@@ -276,13 +287,8 @@ function App() {
             tác native sẽ không chạy.
           </div>
         )}
-        {locked && (
-          <div className="notice">
-            Dừng tất cả profile và engine trước khi chỉnh sửa cấu hình.
-          </div>
-        )}
         {tab === "applications" && (!cfg.engine_path || !engineSetup?.environment?.driver_installed || engineSetupActive(engineSetup)) && <EngineSetup status={engineSetup} disabled={busy || locked || !!snapshot?.local_running.length || !snapshot} install={() => void installEngine()} />}
-        {tab === "applications" && snapshot && <RunningApplications snapshot={snapshot} busy={busy} apply={applyApplication} />}
+        {tab === "applications" && snapshot && <RunningApplications snapshot={snapshot} busy={busy} apply={applyApplication} removeProxy={removeApplicationProxy} />}
         {tab !== "settings" && tab !== "applications" && (
           <section className="panel">
             <div className="panel-heading">
@@ -476,13 +482,6 @@ function App() {
             )}
             {tab === "rules" && (
               <>
-                <div className="notice inline">
-                  SOCKS5 TCP/UDP; HTTP CONNECT chỉ TCP qua local relay.
-                  Quy tắc áp dụng mọi tiến trình cùng EXE. Để chọn ứng dụng đang chạy,
-                  mở mục Ứng dụng đang mở. Quy tắc trình duyệt TCP tự chặn UDP/QUIC;
-                  DNS hệ thống và UDP của ứng dụng khác có thể đi trực tiếp.
-                  Chưa có kill switch.
-                </div>
                 <div className="table-wrap">
                   <table>
                     <thead>
@@ -522,10 +521,10 @@ function App() {
                                 Sửa
                               </button>
                               <button
-                                disabled={locked || busy}
-                                onClick={() => remove("rules", r.id)}
+                                disabled={busy}
+                                onClick={() => removeApplicationProxy(r)}
                               >
-                                Xóa
+                                {snapshot?.engine_running && r.enabled ? "Dùng IP mặc định" : "Xóa"}
                               </button>
                             </div>
                           </td>
@@ -587,10 +586,6 @@ function App() {
             </p>
           </section>
         )}
-        <footer>
-          RouteLab · Local proxy relay · Không thay đổi proxy toàn hệ thống.
-        </footer>
-        <Updater active={busy || locked || !!snapshot?.local_running.length} />
       </main>
       {edit && (
         <div className="overlay">

@@ -40,6 +40,65 @@ fn cleanup(root: PathBuf) {
 }
 
 #[tokio::test]
+async fn offline_removal_preserves_shared_proxy_and_rejects_stale_selection() {
+    let (root, state, bot_id, _) = fixture().await;
+    let mut data = state.data.lock().await;
+    let rule = Rule {
+        id: Uuid::new_v4(),
+        executable: root.join("msedge.exe").to_string_lossy().into_owned(),
+        proxy_id: data.config.proxies[0].id,
+        enabled: true,
+        udp: false,
+    };
+    data.config.proxies[0].username = "fixture".into();
+    data.config.proxies[0].password = "session".into();
+    data.config.rules.push(rule.clone());
+    let mut other = rule.clone();
+    other.id = Uuid::new_v4();
+    other.executable = root.join("other.exe").to_string_lossy().into_owned();
+    data.config.rules.push(other.clone());
+    state.store.save(&data.config).unwrap();
+    drop(data);
+    let mut stale = rule.clone();
+    stale.enabled = false;
+    assert!(remove_rule(&state, stale).await.is_err());
+    assert_eq!(state.store.load().unwrap().rules.len(), 2);
+    let result = remove_rule(&state, rule).await.unwrap();
+    assert!(!result.engine_running);
+    assert_eq!(result.config.proxies[0].password, "session");
+    let saved = state.store.load().unwrap();
+    assert!(saved.rules == vec![other]);
+    assert_eq!(saved.local_proxies[0].id, bot_id);
+    assert!(saved.proxies[0].password.is_empty());
+    cleanup(root);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn removing_last_active_rule_stops_engine_but_keeps_disabled_rules() {
+    let (root, state, _, _) = fixture().await;
+    let mut data = state.data.lock().await;
+    let active = Rule {
+        id: Uuid::new_v4(),
+        executable: root.join("test.exe").to_string_lossy().into_owned(),
+        proxy_id: data.config.proxies[0].id,
+        enabled: true,
+        udp: false,
+    };
+    let mut other = active.clone();
+    other.id = Uuid::new_v4();
+    other.executable = root.join("other.exe").to_string_lossy().into_owned();
+    other.enabled = false;
+    data.config.rules = vec![active.clone(), other.clone()];
+    data.engine = Some(Engine::test_process());
+    drop(data);
+    let result = remove_rule(&state, active).await.unwrap();
+    assert!(!result.engine_running);
+    assert!(state.store.load().unwrap().rules == vec![other]);
+    cleanup(root);
+}
+
+#[tokio::test]
 async fn update_is_rejected_without_interrupting_an_active_bot_proxy() {
     let (root, state, id, port) = fixture().await;
     {
