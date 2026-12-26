@@ -111,7 +111,12 @@ export function RunningApplications({ snapshot, busy, apply }: {
         {snapshot.engine_running && message && <div className="app-success" role="status">{message}</div>}
         {stats && selected && <>
           <p><b>{stats.connected > 0 ? `${stats.connected} kết nối TCP đã mở qua proxy ${currentProxy?.name ?? ""}.` : "Chưa ghi nhận kết nối TCP nào qua proxy của ứng dụng này."}</b> {stats.failed > 0 && `${stats.failed} lần kết nối thất bại.`}</p>
-          {/^(chrome|msedge|brave)\.exe$/i.test(selected.name) && <BrowserCheck key={key(selected) + rule?.proxy_id} />}
+          {rule && /^(chrome|msedge|brave)\.exe$/i.test(selected.name) && <>
+            <p>{snapshot.browser_ipv6.includes(rule.id)
+              ? "Đang dùng IPv4 và IPv6 qua proxy."
+              : "Đang dùng IPv4 qua proxy vì chưa xác minh được IPv6. Trang chỉ hỗ trợ IPv6 sẽ không mở được."}</p>
+            <BrowserCheck key={key(selected) + rule.proxy_id} />
+          </>}
         </>}
       </div>
     </div>

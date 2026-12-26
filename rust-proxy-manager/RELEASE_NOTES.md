@@ -1,3 +1,9 @@
+RouteLab 0.1.10
+
+- Sửa trường hợp Edge, Chrome hoặc Brave báo ERR_CONNECTION_RESET khi proxy từ chối đích IPv6. RouteLab thử kết nối IPv6 qua proxy trước khi bật IPv6 cho quy tắc trình duyệt TCP.
+- Nếu chưa xác minh được IPv6, trình duyệt dùng IPv4 qua proxy. Trang chỉ có IPv6 sẽ không truy cập được ở chế độ này. Cấu hình IPv6 của Windows và các ứng dụng khác giữ nguyên.
+- Xem chế độ IP trong mục Ứng dụng đang mở. Khi đổi giữa hai chế độ, RouteLab khởi động lại engine, có thể gián đoạn kết nối đang dùng.
+
 RouteLab 0.1.9
 
 - Khi khởi động engine với quy tắc trình duyệt TCP, RouteLab chờ ProxiFyre mở cổng rồi mới làm mới kết nối. Cửa sổ và tab vẫn mở, nhưng tác vụ mạng có thể bị gián đoạn.

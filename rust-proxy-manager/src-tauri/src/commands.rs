@@ -8,7 +8,10 @@ use crate::{
     store::Store,
 };
 use serde::Serialize;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 use tauri::State;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -124,6 +127,7 @@ pub struct Snapshot {
     running: Vec<Running>,
     engine_running: bool,
     relay_stats: HashMap<Uuid, crate::proxy::relay::RelayStats>,
+    browser_ipv6: HashSet<Uuid>,
     engine_error: Option<String>,
     local_running: Vec<Uuid>,
 }
@@ -179,6 +183,11 @@ impl Data {
                 })
                 .collect(),
             engine_running: self.engine.is_some(),
+            browser_ipv6: self
+                .engine
+                .as_ref()
+                .map(|e| e.browser_ipv6.clone())
+                .unwrap_or_default(),
             relay_stats: self
                 .engine
                 .as_ref()
@@ -239,8 +248,11 @@ pub async fn running_applications() -> Result<ApplicationList, String> {
         .map_err(|e| e.to_string())?
 }
 
-async fn start_checked_engine(config: &Config) -> Result<Engine, String> {
-    let mut engine = Engine::start(config).await?;
+async fn start_checked_engine(
+    config: &Config,
+    browser_ipv6: HashSet<Uuid>,
+) -> Result<Engine, String> {
+    let mut engine = Engine::start(config, browser_ipv6).await?;
     engine.wait_ready(config).await?;
     Ok(engine)
 }
@@ -248,13 +260,13 @@ async fn start_checked_engine(config: &Config) -> Result<Engine, String> {
 async fn restore_engine(
     data: &mut Data,
     previous: &Config,
-    was_running: bool,
+    old_ipv6: Option<HashSet<Uuid>>,
     error: String,
 ) -> String {
-    if !was_running {
+    let Some(old_ipv6) = old_ipv6 else {
         return error;
-    }
-    match start_checked_engine(previous).await {
+    };
+    match start_checked_engine(previous, old_ipv6).await {
         Ok(engine) => { data.engine = Some(engine); format!("{error}. Đã khôi phục engine với cấu hình cũ.") }
         Err(rollback) => format!("{error}. Không khôi phục được engine: {rollback}. Hãy kiểm tra engine trước khi dùng ứng dụng."),
     }
@@ -283,11 +295,13 @@ pub async fn apply_application_proxy(
     let checked = checker::check(candidate.proxy(proxy_id)?.clone())
         .await
         .map_err(|e| format!("Chưa áp dụng proxy mới. {e}"))?;
+    let ipv6_verified = is_browser(&selected.executable)
+        && checker::browser_ipv6(candidate.proxy(proxy_id)?.clone()).await;
     applications::verify_selection(&selected)?;
     if data
         .engine
         .as_ref()
-        .is_some_and(|engine| engine.can_switch_tcp(rule_id))
+        .is_some_and(|engine| engine.can_switch_tcp(rule_id, ipv6_verified))
     {
         // Persist first. With the runtime lock held, the validated relay cannot
         // be removed between this check and the infallible upstream replacement.
@@ -305,9 +319,18 @@ pub async fn apply_application_proxy(
         )
         .await);
     }
-    let was_running = data.engine.is_some();
-    if was_running && !allow_restart {
+    let old_ipv6 = data
+        .engine
+        .as_ref()
+        .map(|engine| engine.browser_ipv6.clone());
+    if old_ipv6.is_some() && !allow_restart {
         return Err("Cần khởi động lại engine để thêm hoặc thay đổi quy tắc này. Chọn cho phép khởi động lại rồi thử lại.".into());
+    }
+    let mut browser_ipv6 = old_ipv6.clone().unwrap_or_default();
+    if ipv6_verified {
+        browser_ipv6.insert(rule_id);
+    } else {
+        browser_ipv6.remove(&rule_id);
     }
     if let Some(mut old) = data.engine.take() {
         if let Err(error) = old.stop() {
@@ -315,9 +338,9 @@ pub async fn apply_application_proxy(
             return Err(error);
         }
     }
-    let mut engine = match start_checked_engine(&candidate).await {
+    let mut engine = match start_checked_engine(&candidate, browser_ipv6).await {
         Ok(engine) => engine,
-        Err(error) => return Err(restore_engine(&mut data, &previous, was_running, error).await),
+        Err(error) => return Err(restore_engine(&mut data, &previous, old_ipv6, error).await),
     };
     if let Err(error) = state.store.save(&candidate) {
         if let Err(cleanup) = engine.stop() {
@@ -325,7 +348,7 @@ pub async fn apply_application_proxy(
             return Err(format!("{error}. Không dừng được engine mới: {cleanup}. Kiểm tra ProxiFyre trước khi tiếp tục."));
         }
         drop(engine);
-        return Err(restore_engine(&mut data, &previous, was_running, error).await);
+        return Err(restore_engine(&mut data, &previous, old_ipv6, error).await);
     }
     data.engine = Some(engine);
     data.config = candidate;
@@ -444,15 +467,21 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Snapshot, String
         .iter()
         .filter(|r| r.enabled && !r.udp && is_browser(&r.executable))
         .collect();
-    let mut checked = std::collections::HashSet::new();
+    let mut checked = HashMap::new();
+    let mut browser_ipv6 = HashSet::new();
     for rule in &browser_rules {
-        if checked.insert(rule.proxy_id) {
-            checker::check(config.proxy(rule.proxy_id)?.clone())
+        if let std::collections::hash_map::Entry::Vacant(entry) = checked.entry(rule.proxy_id) {
+            let proxy = config.proxy(rule.proxy_id)?;
+            checker::check(proxy.clone())
                 .await
                 .map_err(|e| format!("Chưa bật engine. {e}"))?;
+            entry.insert(checker::browser_ipv6(proxy.clone()).await);
+        }
+        if checked[&rule.proxy_id] {
+            browser_ipv6.insert(rule.id);
         }
     }
-    let engine = start_checked_engine(&config).await?;
+    let engine = start_checked_engine(&config, browser_ipv6).await?;
     d.engine = Some(engine);
     let mut warnings = Vec::new();
     for rule in browser_rules {

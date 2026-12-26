@@ -2,7 +2,7 @@ use routelab::{
     app_routing::plan,
     applications::same_executable,
     model::{Config, Protocol, Proxy},
-    routing::engine_config,
+    routing::{engine_config, engine_config_with_ipv6},
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -79,6 +79,36 @@ fn rejects_missing_proxy_authentication_and_protected_executables() {
         .is_err());
     }
     assert!(f.config.rules.is_empty());
+}
+
+#[test]
+fn browser_address_family_follows_the_verified_rule_only() {
+    let f = Fixture::new();
+    let (mut config, first) = plan(&f.config, &f.exe, f.config.proxies[0].id).unwrap();
+    let mut relays = HashMap::from([(first, "127.0.0.1:34567".parse().unwrap())]);
+    for (name, port) in [
+        ("msedge.exe", 34568),
+        ("Brave.EXE", 34569),
+        ("other.exe", 34570),
+    ] {
+        let path = f.root.join(name);
+        std::fs::write(&path, b"fixture").unwrap();
+        let (next, id) = plan(&config, &path.to_string_lossy(), f.config.proxies[0].id).unwrap();
+        relays.insert(id, format!("127.0.0.1:{port}").parse().unwrap());
+        config = next;
+    }
+    let edge = config.rules[1].id;
+    let v4 = serde_json::json!(["IPv4"]);
+    let dual = serde_json::json!(["IPv4", "IPv6"]);
+    let rows = &engine_config_with_ipv6(&config, &relays, &[edge].into()).unwrap()["proxies"];
+    assert_eq!(rows[0]["supportedAddressFamilies"], v4);
+    assert_eq!(rows[1]["supportedAddressFamilies"], dual);
+    assert_eq!(rows[2]["supportedAddressFamilies"], v4);
+    assert_eq!(rows[3]["supportedAddressFamilies"], dual);
+    config.rules[0].udp = true;
+    let rows = &engine_config(&config, &relays).unwrap()["proxies"];
+    assert_eq!(rows[0]["supportedAddressFamilies"], dual);
+    assert_eq!(rows[1]["supportedAddressFamilies"], v4);
 }
 
 #[test]

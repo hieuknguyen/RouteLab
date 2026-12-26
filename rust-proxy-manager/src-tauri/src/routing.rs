@@ -7,11 +7,22 @@ use crate::{
     proxy::relay::Relay,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, net::SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+};
 use std::{path::Path, process::Child};
 use uuid::Uuid;
 
 pub fn engine_config(config: &Config, local: &HashMap<Uuid, SocketAddr>) -> Result<Value, String> {
+    engine_config_with_ipv6(config, local, &HashSet::new())
+}
+
+pub fn engine_config_with_ipv6(
+    config: &Config,
+    local: &HashMap<Uuid, SocketAddr>,
+    browser_ipv6: &HashSet<Uuid>,
+) -> Result<Value, String> {
     config.validate()?;
     let mut proxies = Vec::new();
     for rule in config.rules.iter().filter(|r| r.enabled) {
@@ -34,11 +45,16 @@ pub fn engine_config(config: &Config, local: &HashMap<Uuid, SocketAddr>) -> Resu
         if !Path::new(&rule.executable).is_file() {
             return Err(format!("Không tìm thấy {}", rule.executable));
         }
+        // ProxiFyre drops unsupported IPv6 SYNs before its local TCP listener
+        // accepts them. Chromium can then try IPv4 on dual-stack sites.
+        let ipv4_only = !rule.udp
+            && crate::model::is_browser(&rule.executable)
+            && !browser_ipv6.contains(&rule.id);
         proxies.push(json!({
             "appNames":[rule.executable],"socks5ProxyEndpoint":endpoint,
             "username":username,"password":password,"socks5Transport":"TCP",
             "supportedProtocols":if rule.udp {vec!["TCP","UDP"]}else{vec!["TCP"]},
-            "supportedAddressFamilies":["IPv4","IPv6"]
+            "supportedAddressFamilies": if ipv4_only { vec!["IPv4"] } else { vec!["IPv4","IPv6"] }
         }));
     }
     if proxies.is_empty() {
@@ -62,6 +78,7 @@ pub fn engine_config(config: &Config, local: &HashMap<Uuid, SocketAddr>) -> Resu
     )
 }
 pub struct Engine {
+    pub(crate) browser_ipv6: HashSet<Uuid>,
     child: Child,
     config: Option<ConfigLease>,
     relays: HashMap<Uuid, Relay>,
@@ -102,17 +119,18 @@ impl Engine {
         }
         Ok(())
     }
-    pub fn can_switch_tcp(&self, id: Uuid) -> bool {
-        self.relays.get(&id).is_some_and(|relay| relay.is_running())
+    pub fn can_switch_tcp(&self, id: Uuid, ipv6_verified: bool) -> bool {
+        self.browser_ipv6.contains(&id) == ipv6_verified
+            && self.relays.get(&id).is_some_and(|relay| relay.is_running())
     }
     // Caller holds the runtime lock, validates the proxy, and checks can_switch_tcp.
     pub(crate) fn switch_tcp(&self, id: Uuid, proxy: Proxy) {
         self.relays[&id].replace_proxy(proxy);
     }
-    pub async fn start(c: &Config) -> Result<Self, String> {
+    pub async fn start(c: &Config, browser_ipv6: HashSet<Uuid>) -> Result<Self, String> {
         #[cfg(not(windows))]
         {
-            let _ = c;
+            let _ = (c, browser_ipv6);
             return Err("Engine chỉ hỗ trợ Windows".into());
         }
         #[cfg(windows)]
@@ -144,8 +162,12 @@ impl Engine {
                     relays.insert(rule.id, relay);
                 }
             }
-            let data = serde_json::to_string_pretty(&engine_config(c, &endpoints)?)
-                .map_err(|e| e.to_string())?;
+            let data = serde_json::to_string_pretty(&engine_config_with_ipv6(
+                c,
+                &endpoints,
+                &browser_ipv6,
+            )?)
+            .map_err(|e| e.to_string())?;
             let handover = tokio::task::spawn_blocking(EngineHandover::pause)
                 .await
                 .map_err(|e| e.to_string())??;
@@ -175,6 +197,7 @@ impl Engine {
                         }
                     };
                     Ok(Self {
+                        browser_ipv6,
                         child,
                         config: Some(config),
                         relays,
@@ -371,6 +394,7 @@ mod tests {
             .unwrap();
         let pid = child.id();
         let mut engine = Engine {
+            browser_ipv6: HashSet::from([ids[1]]),
             child,
             config: None,
             relays: HashMap::from([(ids[0], first), (ids[1], second)]),
@@ -383,7 +407,10 @@ mod tests {
         assert_eq!(byte(&mut changed).await, b'A');
         assert_eq!(byte(&mut unchanged).await, b'A');
         assert_eq!(engine.relay_stats()[&ids[0]].connected, 1);
-        assert!(engine.can_switch_tcp(ids[0]));
+        assert!(engine.can_switch_tcp(ids[0], false));
+        assert!(!engine.can_switch_tcp(ids[0], true));
+        assert!(engine.can_switch_tcp(ids[1], true));
+        assert!(!engine.can_switch_tcp(ids[1], false));
         engine.switch_tcp(ids[0], b.proxy.clone());
         assert_eq!(engine.relay_stats()[&ids[0]].connected, 0);
         assert_eq!(engine.relay_stats()[&ids[1]].connected, 1);
