@@ -24,6 +24,9 @@ jobs:
         run: npm --prefix "$env:APP_PATH" ci --no-audit --no-fund
       - shell: pwsh
         run: node --test "$env:APP_PATH/scripts/release.test.mjs"
+      - name: Build frontend for Tauri tests
+        shell: pwsh
+        run: npm --prefix "$env:APP_PATH" run build
       - shell: pwsh
         run: cargo test --release --locked --no-default-features --features desktop,custom-protocol --manifest-path "$env:APP_PATH/src-tauri/Cargo.toml"
       - name: Build unsigned CI installer

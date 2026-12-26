@@ -1,3 +1,8 @@
+RouteLab 0.1.8
+
+- Khi khởi động, RouteLab tự hoàn tất dọn dẹp nếu quy tắc tường lửa cũ đã bị xóa.
+- Nếu Windows không cho đọc hoặc gỡ quy tắc, RouteLab giữ thông tin để thử lại và hiển thị chi tiết lỗi hoặc mã thoát của PowerShell.
+
 RouteLab 0.1.7
 
 - Sửa trường hợp Edge/Chrome/Brave vẫn giữ kết nối trực tiếp trước khi bật engine: sau khi áp dụng proxy, tự làm mới riêng tiến trình NetworkService, giữ nguyên cửa sổ/tab.

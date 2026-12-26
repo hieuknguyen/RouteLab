@@ -211,7 +211,12 @@ impl EngineSetup {
         match result {
             Ok(Some(_)) => self.phase(Phase::Ready, "Engine đã sẵn sàng. Đường dẫn được lưu tự động; cấu hình cũ sẽ được sao lưu và khôi phục khi dùng định tuyến"),
             Ok(None) => {},
-            Err(error) => { let mut status = self.state(); status.phase = Phase::Error; status.message = "Chưa hoàn tất cài engine; có thể thử lại sau khi xử lý lỗi".into(); status.error = Some(error); },
+            Err(error) => {
+                let mut status = self.state();
+                status.phase = Phase::Error;
+                status.message = "Chưa chuẩn bị xong engine. Sau khi xử lý lỗi, chọn “Thử lại ngay”.".into();
+                status.error = Some(error);
+            },
         }
         Ok(self.state().clone())
     }

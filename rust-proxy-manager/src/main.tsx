@@ -221,7 +221,7 @@ function App() {
           {snapshot?.engine_running
             ? "Engine process đang chạy"
             : "Engine đã dừng"}
-          <small>Windows · v0.1.7</small>
+          <small>Windows · v0.1.8</small>
           <small>Bấm X để chạy nền. Mở lại hoặc thoát hẳn từ biểu tượng ở khay hệ thống.</small>
         </div>
       </aside>

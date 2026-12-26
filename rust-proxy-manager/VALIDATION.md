@@ -1,4 +1,12 @@
-# Validation report — RouteLab 0.1.7
+# Validation report — RouteLab 0.1.8
+
+Windows x64 local checks passed with 40 Rust tests and 3 Node release tests, including the TypeScript and Vite production build.
+
+- Reproduced the empty error in 0.1.7 by recovering a journal for a nonexistent firewall rule. In 0.1.8, the same Windows PowerShell query using a random test rule ID completes recovery and clears the test journal. No live firewall rule was created or removed by the test.
+- A simulated lookup denial still stops recovery. A PowerShell process that exits with code 37 and no output now produces a diagnostic containing the code.
+- The other computer was not accessed. Its exact Windows error and subsequent installation remain unverified.
+
+## Previous 0.1.7 validation
 
 Executed on Windows x64 on 2026-12-13:
 - Reproduced the reported mismatch on the live 0.1.6 host without changing its configuration: configured upstream and live Edge relay both completed authenticated-TLS HTTPS requests to the public IP endpoint and reported the proxy exit; direct control reported the local ISP address.

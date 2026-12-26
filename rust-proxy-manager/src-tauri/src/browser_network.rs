@@ -152,7 +152,13 @@ if ($env:ROUTELAB_NETWORK_ACTION -eq 'add') {
 }
 foreach ($row in $rows) {
   $name='RouteLab-Browser-TCP-'+$row.id
-  $existing=Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+  try {
+    $existing=Get-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction Stop
+  } catch {
+    # Only an absent rule is safe to ignore. Keep the recovery journal on lookup errors.
+    if ($_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_InstanceID,Get-NetFirewallRule') { throw }
+    $existing=$null
+  }
   if ($existing) {
     $programs=@($existing | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)
     if ($existing.Group -ne 'RouteLab Browser TCP' -or $programs.Count -ne 1 -or $programs[0] -ine $row.executable) { throw 'A conflicting firewall rule has a different owner or program.' }
@@ -162,6 +168,8 @@ foreach ($row in $rows) {
     New-NetFirewallRule -Name $name -DisplayName $name -Group 'RouteLab Browser TCP' -Description 'Temporary UDP block while RouteLab routes this browser through TCP. Removed when routing stops.' -Direction Outbound -Action Block -Program $row.executable -Protocol UDP -Profile Any -Enabled True -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
   }
 }
+# A handled missing rule must not determine the exit status of powershell -Command.
+exit 0
 "#;
 const RECONNECT_SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
@@ -230,13 +238,17 @@ fn powershell(script: &str, environment: &[(&str, String)]) -> Result<String, St
     }
     let result = child.wait_with_output().map_err(|e| e.to_string())?;
     if !result.status.success() {
-        return Err(format!(
-            "Không chuẩn bị được mạng trình duyệt: {}",
-            String::from_utf8_lossy(&result.stderr)
-                .chars()
-                .take(1800)
-                .collect::<String>()
-        ));
+        let detail = [&result.stderr, &result.stdout]
+            .into_iter()
+            .map(|bytes| String::from_utf8_lossy(bytes))
+            .find(|text| !text.trim().is_empty())
+            .map(|text| text.trim().chars().take(1800).collect::<String>())
+            .unwrap_or_else(|| "Windows không trả về chi tiết lỗi.".into());
+        let code = result.status.code().map_or_else(
+            || result.status.to_string(),
+            |code| format!("mã thoát {code}"),
+        );
+        return Err(format!("PowerShell gặp lỗi ({code}). {detail}"));
     }
     Ok(String::from_utf8_lossy(&result.stdout).into_owned())
 }
@@ -263,7 +275,14 @@ fn native_rules(action: Action, rows: &[BrowserRule]) -> Result<(), String> {
                     .into(),
                 ),
             ],
-        )?;
+        )
+        .map_err(|error| {
+            let operation = match action {
+                Action::Add => "thiết lập",
+                Action::Remove => "dọn",
+            };
+            format!("Không thể {operation} quy tắc Windows Firewall cho trình duyệt. {error}")
+        })?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -280,7 +299,8 @@ pub async fn reconnect(executable: &str) -> Result<u32, String> {
     #[cfg(windows)]
     {
         tokio::task::spawn_blocking(move || {
-            let output = powershell(RECONNECT_SCRIPT, &[("ROUTELAB_BROWSER_EXE", executable)])?;
+            let output = powershell(RECONNECT_SCRIPT, &[("ROUTELAB_BROWSER_EXE", executable)])
+                .map_err(|error| format!("Không thể làm mới kết nối trình duyệt. {error}"))?;
             let result: serde_json::Value =
                 serde_json::from_str(output.trim()).map_err(|e| e.to_string())?;
             Ok(result["restarted_network_workers"]
@@ -338,6 +358,41 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+    #[test]
+    #[cfg(windows)]
+    fn startup_recovers_when_windows_already_removed_the_rule() {
+        let (root, config) = fixture();
+        // Only a journal fixture, with a fresh UUID and a nonexistent test EXE.
+        fs::write(
+            root.join(JOURNAL),
+            serde_json::to_vec(&rules(&config)).unwrap(),
+        )
+        .unwrap();
+        BrowserNetwork::recover(&root).unwrap();
+        assert!(!root.join(JOURNAL).exists());
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    #[cfg(windows)]
+    fn firewall_lookup_errors_are_not_treated_as_missing_rules() {
+        let script =
+            format!("function Get-NetFirewallRule {{ throw 'lookup denied' }}\n{FIREWALL_SCRIPT}");
+        let error = powershell(
+            &script,
+            &[
+                ("ROUTELAB_NETWORK_ACTION", "remove".into()),
+                ("ROUTELAB_NETWORK_RULES", r#"[{"id":"test"}]"#.into()),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("lookup denied"), "{error}");
+    }
+    #[test]
+    #[cfg(windows)]
+    fn silent_powershell_failure_still_reports_the_exit_code() {
+        let error = powershell("exit 37", &[]).unwrap_err();
+        assert!(error.contains("37"), "{error}");
     }
     #[test]
     fn browser_rules_are_recorded_before_setup_and_removed_on_release() {
