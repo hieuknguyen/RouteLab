@@ -1,3 +1,10 @@
+RouteLab 0.1.9
+
+- Khi khởi động engine với quy tắc trình duyệt TCP, RouteLab chờ ProxiFyre mở cổng rồi mới làm mới kết nối. Cửa sổ và tab vẫn mở, nhưng tác vụ mạng có thể bị gián đoạn.
+- Mục Ứng dụng đang mở hiển thị số kết nối TCP qua proxy và số lần kết nối thất bại. Bộ đếm bắt đầu lại khi đổi proxy.
+- Thêm nút sao chép liên kết kiểm tra IP cho Chrome, Edge và Brave. IP kiểm tra riêng proxy có thể khác IP trong trình duyệt nếu dùng proxy xoay.
+- Vẫn chặn UDP khi dùng quy tắc chỉ TCP. Nếu gặp ERR_QUIC_PROTOCOL_ERROR, thử tải lại trang bằng Ctrl + Shift + R.
+
 RouteLab 0.1.8
 
 - Khi khởi động, RouteLab tự hoàn tất dọn dẹp nếu quy tắc tường lửa cũ đã bị xóa.

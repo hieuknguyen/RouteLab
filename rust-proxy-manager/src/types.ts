@@ -38,6 +38,7 @@ export interface Snapshot {
   config: Config;
   running: { id: string; pid: number; port: number }[];
   engine_running: boolean;
+  relay_stats: Record<string, { connected: number; failed: number }>;
   engine_error: string | null;
   local_running: string[];
 }

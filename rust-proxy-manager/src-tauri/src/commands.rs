@@ -123,6 +123,7 @@ pub struct Snapshot {
     config: Config,
     running: Vec<Running>,
     engine_running: bool,
+    relay_stats: HashMap<Uuid, crate::proxy::relay::RelayStats>,
     engine_error: Option<String>,
     local_running: Vec<Uuid>,
 }
@@ -178,6 +179,11 @@ impl Data {
                 })
                 .collect(),
             engine_running: self.engine.is_some(),
+            relay_stats: self
+                .engine
+                .as_ref()
+                .map(Engine::relay_stats)
+                .unwrap_or_default(),
             engine_error,
             local_running: self.local_proxies.active(),
         }
@@ -204,14 +210,26 @@ async fn applied_result(
     let mut warning = None;
     let network = if is_browser(executable) {
         match crate::browser_network::reconnect(executable).await {
-            Ok(count) if count > 0 => " Đã làm mới kết nối mạng trình duyệt, giữ nguyên cửa sổ và tab. UDP/QUIC bị chặn trong phiên TCP này.",
-            Ok(_) => " Chưa thấy tiến trình mạng trình duyệt cần làm mới; quy tắc sẽ bắt các kết nối TCP mới.",
-            Err(error) => { warning = Some(format!("Proxy đã cấu hình, nhưng chưa làm mới được kết nối trình duyệt: {error}")); "" },
+            Ok(count) if count > 0 => " Đã yêu cầu trình duyệt kết nối lại.",
+            Ok(_) => {
+                warning = Some("Không tìm thấy tiến trình mạng để làm mới. Các kết nối cũ có thể vẫn dùng IP trước đó.".into());
+                ""
+            }
+            Err(error) => {
+                warning = Some(format!(
+                    "Proxy đã cấu hình, nhưng chưa làm mới được kết nối trình duyệt: {error}"
+                ));
+                ""
+            }
         }
     } else {
         ""
     };
-    ApplicationProxyResult { snapshot: data.snapshot(), message: format!("{base} IP kiểm tra qua proxy: {ip}.{network} Tải lại trang kiểm tra IP để xem kết quả của trình duyệt; IP qua proxy kiểm tra không thay thế xác minh trong ứng dụng."), warning }
+    let snapshot = data.snapshot();
+    if !snapshot.engine_running {
+        warning = Some("Engine đã dừng. Ứng dụng có thể dùng mạng trực tiếp.".into());
+    }
+    ApplicationProxyResult { snapshot, message: format!("{base}{network} IP khi thử riêng proxy là {ip}. Proxy xoay có thể đổi IP giữa các lần kiểm tra."), warning }
 }
 
 #[tauri::command]
@@ -223,13 +241,7 @@ pub async fn running_applications() -> Result<ApplicationList, String> {
 
 async fn start_checked_engine(config: &Config) -> Result<Engine, String> {
     let mut engine = Engine::start(config).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    if !engine.alive() {
-        return Err(
-            "Engine đã thoát. Kiểm tra quyền Administrator, Windows Packet Filter và log ProxiFyre"
-                .into(),
-        );
-    }
+    engine.wait_ready(config).await?;
     Ok(engine)
 }
 
@@ -268,7 +280,10 @@ pub async fn apply_application_proxy(
     Engine::validate_start(&candidate)?;
     // A process/relay being alive does not establish Internet reachability.
     // Reject a bad upstream before changing the current working route.
-    let checked = checker::check(candidate.proxy(proxy_id)?.clone()).await?;
+    let checked = checker::check(candidate.proxy(proxy_id)?.clone())
+        .await
+        .map_err(|e| format!("Chưa áp dụng proxy mới. {e}"))?;
+    applications::verify_selection(&selected)?;
     if data
         .engine
         .as_ref()
@@ -294,8 +309,6 @@ pub async fn apply_application_proxy(
     if was_running && !allow_restart {
         return Err("Cần khởi động lại engine để thêm hoặc thay đổi quy tắc này. Chọn cho phép khởi động lại rồi thử lại.".into());
     }
-    // Validate the identity again immediately before changing routing state.
-    applications::verify_selection(&selected)?;
     if let Some(mut old) = data.engine.take() {
         if let Err(error) = old.stop() {
             data.engine = Some(old);
@@ -425,13 +438,34 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Snapshot, String
     if d.engine.is_some() {
         return Err("Engine đang chạy".into());
     }
-    let engine = Engine::start(&d.config).await?;
+    Engine::validate_start(&config)?;
+    let browser_rules: Vec<_> = config
+        .rules
+        .iter()
+        .filter(|r| r.enabled && !r.udp && is_browser(&r.executable))
+        .collect();
+    let mut checked = std::collections::HashSet::new();
+    for rule in &browser_rules {
+        if checked.insert(rule.proxy_id) {
+            checker::check(config.proxy(rule.proxy_id)?.clone())
+                .await
+                .map_err(|e| format!("Chưa bật engine. {e}"))?;
+        }
+    }
+    let engine = start_checked_engine(&config).await?;
     d.engine = Some(engine);
-    // Detect immediate launch failure rather than claiming packets are routed.
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    let s = d.snapshot();
+    let mut warnings = Vec::new();
+    for rule in browser_rules {
+        if let Err(error) = crate::browser_network::reconnect(&rule.executable).await {
+            warnings.push(error);
+        }
+    }
+    let mut s = d.snapshot();
     if !s.engine_running {
         return Err(s.engine_error.unwrap_or("Engine đã thoát".into()));
+    }
+    if !warnings.is_empty() {
+        s.engine_error = Some(warnings.join(" "));
     }
     Ok(s)
 }

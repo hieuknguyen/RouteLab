@@ -5,6 +5,24 @@ import type { ApplicationList, ProcessIdentity, RunningApplication, Snapshot } f
 const samePath = (a: string, b: string) => a.replaceAll("/", "\\").toLowerCase() === b.replaceAll("/", "\\").toLowerCase();
 const key = (app: ProcessIdentity) => `${app.pid}:${app.created_at}`;
 
+function BrowserCheck() {
+  const [link, setLink] = useState("");
+  async function copyLink() {
+    const url = `https://api.ipify.org/?format=json&check=${crypto.randomUUID()}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setLink("copied");
+    } catch {
+      setLink(url);
+    }
+  }
+  return <>
+    <button onClick={() => void copyLink()}>Sao chép link kiểm tra IP</button>
+    {link && link !== "copied" && <input aria-label="Link kiểm tra IP" readOnly value={link} onFocus={e => e.target.select()} />}
+    <p className="app-hint" role="status">{link === "copied" ? "Đã sao chép. " : ""}Dán link vào tab mới của trình duyệt đã chọn để xem IP. Nếu trang báo ERR_QUIC_PROTOCOL_ERROR, thử tải lại bằng Ctrl + Shift + R. RouteLab chặn UDP khi dùng proxy TCP.</p>
+  </>;
+}
+
 export function RunningApplications({ snapshot, busy, apply }: {
   snapshot: Snapshot;
   busy: boolean;
@@ -38,6 +56,8 @@ export function RunningApplications({ snapshot, busy, apply }: {
   }
   const rule = selected ? config.rules.find(r => samePath(r.executable, selected.executable)) : undefined;
   const currentProxy = rule ? config.proxies.find(p => p.id === rule.proxy_id) : undefined;
+  const stats = snapshot.engine_running && rule?.enabled && !rule.udp ? snapshot.relay_stats[rule.id] : undefined;
+  useEffect(() => { if (!snapshot.engine_running) setMessage(""); }, [snapshot.engine_running]);
   const chosenProxy = config.proxies.find(p => p.id === proxyId);
   const visible = list?.applications.filter(app => `${app.name} ${app.pid} ${app.executable} ${app.window_titles.join(" ")}`.toLowerCase().includes(search.toLowerCase())) ?? [];
   function select(app: RunningApplication) {
@@ -88,7 +108,11 @@ export function RunningApplications({ snapshot, busy, apply }: {
         {rule?.udp && <p>Áp dụng tại đây sẽ chuyển quy tắc này từ TCP + UDP sang chỉ TCP.</p>}
         <button className="primary" disabled={busy || loading || !selected || !chosenProxy || !list?.elevated || !config.engine_path} onClick={() => void submit()}>{busy ? "Đang áp dụng…" : "Áp dụng proxy cho ứng dụng"}</button>
         <p className="app-hint">RouteLab kiểm tra proxy trước khi áp dụng. Khi đổi proxy trình duyệt, các kết nối mạng cũ được làm mới tự động; tải xuống hoặc tác vụ mạng đang chạy có thể bị gián đoạn. Tải lại trang kiểm tra IP sau khi hoàn tất. Dừng engine sẽ gỡ quy tắc UDP tạm.</p>
-        {message && <div className="app-success" role="status">{message}</div>}
+        {snapshot.engine_running && message && <div className="app-success" role="status">{message}</div>}
+        {stats && selected && <>
+          <p><b>{stats.connected > 0 ? `${stats.connected} kết nối TCP đã mở qua proxy ${currentProxy?.name ?? ""}.` : "Chưa ghi nhận kết nối TCP nào qua proxy của ứng dụng này."}</b> {stats.failed > 0 && `${stats.failed} lần kết nối thất bại.`}</p>
+          {/^(chrome|msedge|brave)\.exe$/i.test(selected.name) && <BrowserCheck key={key(selected) + rule?.proxy_id} />}
+        </>}
       </div>
     </div>
   </section>;

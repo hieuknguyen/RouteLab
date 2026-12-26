@@ -2,7 +2,15 @@ use crate::{
     model::Proxy,
     proxy::upstream::{connect, invalid, read_address},
 };
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -10,10 +18,32 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+#[derive(Default)]
+struct Traffic {
+    connected: AtomicU64,
+    failed: AtomicU64,
+}
+struct Target {
+    proxy: Proxy,
+    traffic: Traffic,
+}
+impl Target {
+    fn new(proxy: Proxy) -> Arc<Self> {
+        Arc::new(Self {
+            proxy,
+            traffic: Traffic::default(),
+        })
+    }
+}
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct RelayStats {
+    pub connected: u64,
+    pub failed: u64,
+}
 pub struct Relay {
     pub addr: SocketAddr,
     task: JoinHandle<()>,
-    proxy: watch::Sender<Proxy>,
+    proxy: watch::Sender<Arc<Target>>,
 }
 impl Drop for Relay {
     fn drop(&mut self) {
@@ -31,7 +61,7 @@ impl Relay {
             .await
             .map_err(|e| format!("Không mở được cổng 127.0.0.1:{port}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let (proxy, mut updates) = watch::channel(proxy);
+        let (proxy, mut updates) = watch::channel(Target::new(proxy));
         let task = tokio::spawn(async move {
             let permits = Arc::new(Semaphore::new(128));
             let mut jobs = JoinSet::new();
@@ -56,7 +86,14 @@ impl Relay {
         Ok(Self { addr, task, proxy })
     }
     pub(crate) fn replace_proxy(&self, proxy: Proxy) {
-        self.proxy.send_replace(proxy);
+        self.proxy.send_replace(Target::new(proxy));
+    }
+    pub fn stats(&self) -> RelayStats {
+        let target = self.proxy.borrow();
+        RelayStats {
+            connected: target.traffic.connected.load(Ordering::Relaxed),
+            failed: target.traffic.failed.load(Ordering::Relaxed),
+        }
     }
     pub fn is_running(&self) -> bool {
         !self.task.is_finished()
@@ -96,10 +133,18 @@ async fn negotiate(client: &mut TcpStream, p: &Proxy) -> io::Result<TcpStream> {
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     Ok(upstream)
 }
-async fn handle(mut client: TcpStream, p: Proxy) -> io::Result<()> {
-    let mut upstream = tokio::time::timeout(Duration::from_secs(20), negotiate(&mut client, &p))
-        .await
-        .map_err(|_| invalid("Handshake timed out"))??;
+async fn handle(mut client: TcpStream, target: Arc<Target>) -> io::Result<()> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        negotiate(&mut client, &target.proxy),
+    )
+    .await
+    .map_err(|_| invalid("Handshake timed out"))
+    .and_then(|s| s);
+    let mut upstream = result.inspect_err(|_| {
+        target.traffic.failed.fetch_add(1, Ordering::Relaxed);
+    })?;
+    target.traffic.connected.fetch_add(1, Ordering::Relaxed);
     tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
 }

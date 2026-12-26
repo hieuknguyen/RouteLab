@@ -171,6 +171,48 @@ foreach ($row in $rows) {
 # A handled missing rule must not determine the exit status of powershell -Command.
 exit 0
 "#;
+// Only count listeners owned by the new ProxiFyre process. RouteLab's own
+// upstream relays already listen before the packet router is even spawned.
+#[cfg(windows)]
+const WAIT_LISTENERS: &str = r#"
+$ErrorActionPreference='Stop'
+$owner=[int]$env:ROUTELAB_ENGINE_PID
+$required=[int]$env:ROUTELAB_TCP_RULES
+$timer=[Diagnostics.Stopwatch]::StartNew()
+do {
+  if (-not (Get-Process -Id $owner -ErrorAction SilentlyContinue)) { throw 'ProxiFyre exited before opening TCP listeners.' }
+  # Count one IPv4 listener per TCP relay. An IPv6 listener for the same
+  # relay must not satisfy the check for a second application.
+  $ports=@(Get-NetTCPConnection -State Listen -OwningProcess $owner -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -notlike '*:*' })
+  if ($ports.Count -ge $required) { exit 0 }
+  Start-Sleep -Milliseconds 250
+} while ($timer.Elapsed.TotalSeconds -lt 15)
+throw 'ProxiFyre TCP listeners did not become ready in time.'
+"#;
+
+pub async fn wait_for_listeners(pid: u32, count: usize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || {
+            powershell(
+                WAIT_LISTENERS,
+                &[
+                    ("ROUTELAB_ENGINE_PID", pid.to_string()),
+                    ("ROUTELAB_TCP_RULES", count.to_string()),
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Chưa xác nhận được cổng TCP của ProxiFyre. {e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, count);
+        Err("Chỉ hỗ trợ Windows".into())
+    }
+}
 const RECONNECT_SCRIPT: &str = r#"
 $ErrorActionPreference='Stop'
 $count=0
@@ -358,6 +400,42 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+    #[test]
+    #[cfg(windows)]
+    fn readiness_waits_for_tcp_and_ignores_duplicate_ipv6_listener() {
+        let script = format!(
+            r#"
+            $script:polls = 0
+            function Get-NetTCPConnection {{
+                $script:polls++
+                if ($script:polls -eq 1) {{ return }}
+                @{{LocalAddress='0.0.0.0'}}
+                @{{LocalAddress='::'}}
+                if ($script:polls -eq 3) {{
+                    [Console]::WriteLine('second listener')
+                    @{{LocalAddress='0.0.0.0'}}
+                }}
+                if ($script:polls -gt 3) {{ throw 'missed second listener' }}
+            }}
+            {WAIT_LISTENERS}
+        "#
+        );
+        let result = powershell(
+            &script,
+            &[
+                ("ROUTELAB_ENGINE_PID", std::process::id().to_string()),
+                ("ROUTELAB_TCP_RULES", "2".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result.trim(), "second listener");
+    }
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn readiness_detects_a_real_owned_listener() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        wait_for_listeners(std::process::id(), 1).await.unwrap();
     }
     #[test]
     #[cfg(windows)]

@@ -61,7 +61,9 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      setSnapshot(await fn());
+      const next = await fn();
+      setSnapshot(next);
+      if (next.engine_error) setError(next.engine_error);
       if (close) setEdit(null);
     } catch (e) {
       setError(String(e));
@@ -88,7 +90,10 @@ function App() {
     try {
       const result = await api.applyApplicationProxy(application, proxyId, restart);
       setSnapshot(result.snapshot);
-      if (result.warning) setError(result.warning);
+      if (result.warning) {
+        setError(result.warning);
+        return;
+      }
       return result.message;
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
@@ -221,7 +226,7 @@ function App() {
           {snapshot?.engine_running
             ? "Engine process đang chạy"
             : "Engine đã dừng"}
-          <small>Windows · v0.1.8</small>
+          <small>Windows · v0.1.9</small>
           <small>Bấm X để chạy nền. Mở lại hoặc thoát hẳn từ biểu tượng ở khay hệ thống.</small>
         </div>
       </aside>
@@ -576,8 +581,9 @@ function App() {
               </button>
             </div>
             <p>
-              Trạng thái chỉ xác nhận tiến trình còn sống, không xác nhận gói
-              tin đã được định tuyến. Hãy kiểm tra IP trong ứng dụng đích.
+              Khi bật engine, RouteLab kiểm tra proxy của các quy tắc trình duyệt chỉ dùng TCP
+              và làm mới kết nối sau khi ProxiFyre mở cổng. Tác vụ mạng đang chạy có thể bị gián đoạn.
+              Xem số kết nối trong mục Ứng dụng đang mở và kiểm tra IP trong trình duyệt.
             </p>
           </section>
         )}

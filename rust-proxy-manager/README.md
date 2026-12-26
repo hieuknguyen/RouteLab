@@ -1,5 +1,5 @@
 # RouteLab — Rust Proxy Manager
-**Windows 10/11 x64 · Tauri 2 + React + TypeScript · MVP v0.1.8**
+**Windows 10/11 x64 · Tauri 2 + React + TypeScript · MVP v0.1.9**
 
 Ứng dụng desktop kết hợp Browser Profile Manager (Chrome/Edge/Brave) và quy tắc định tuyến theo ứng dụng Windows. Không thay đổi cài đặt proxy hệ thống. Đây là source MVP, chưa phải bản binary đã được kiểm định, không cam kết ẩn danh, kill switch hoặc IP leak protection tuyệt đối.
 

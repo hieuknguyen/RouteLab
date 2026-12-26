@@ -70,6 +70,12 @@ pub struct Engine {
     browser_network: Option<BrowserNetwork>,
 }
 impl Engine {
+    pub fn relay_stats(&self) -> HashMap<Uuid, crate::proxy::relay::RelayStats> {
+        self.relays
+            .iter()
+            .map(|(id, relay)| (*id, relay.stats()))
+            .collect()
+    }
     pub fn validate_start(c: &Config) -> Result<(), String> {
         c.validate()?;
         let exe = Path::new(&c.engine_path);
@@ -187,6 +193,21 @@ impl Engine {
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+    pub async fn wait_ready(&mut self, config: &Config) -> Result<(), String> {
+        if config
+            .rules
+            .iter()
+            .any(|r| r.enabled && !r.udp && crate::model::is_browser(&r.executable))
+        {
+            crate::browser_network::wait_for_listeners(self.child.id(), self.relays.len()).await?;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        }
+        if !self.alive() {
+            return Err("Engine đã thoát. Kiểm tra quyền Administrator, Windows Packet Filter và log ProxiFyre".into());
+        }
+        Ok(())
+    }
     pub fn stop(&mut self) -> Result<(), String> {
         if self.alive() {
             self.child.kill().map_err(|e| e.to_string())?;
@@ -295,6 +316,41 @@ mod tests {
             .unwrap()
     }
     #[tokio::test]
+    async fn rejected_tunnel_counts_as_failed_only() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy {
+            id: Uuid::new_v4(),
+            name: "reject".into(),
+            protocol: Protocol::HttpConnect,
+            host: "127.0.0.1".into(),
+            port: upstream.local_addr().unwrap().port(),
+            username: "".into(),
+            password: "".into(),
+        };
+        let relay = Relay::start(proxy).await.unwrap();
+        let mut client = TcpStream::connect(relay.addr).await.unwrap();
+        client
+            .write_all(&[5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 1, 1, 187])
+            .await
+            .unwrap();
+        let (mut server, _) = timeout(Duration::from_secs(5), upstream.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        server
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response[..4], &[5, 0, 5, 1]);
+        assert_eq!(relay.stats().connected, 0);
+        assert_eq!(relay.stats().failed, 1);
+    }
+    #[tokio::test]
     async fn switching_one_application_keeps_engine_and_other_application_tunnels() {
         let a = mock_proxy(b'A').await;
         let b = mock_proxy(b'B').await;
@@ -326,8 +382,11 @@ mod tests {
         let mut unchanged = connect(&engine.relays[&ids[1]]).await;
         assert_eq!(byte(&mut changed).await, b'A');
         assert_eq!(byte(&mut unchanged).await, b'A');
+        assert_eq!(engine.relay_stats()[&ids[0]].connected, 1);
         assert!(engine.can_switch_tcp(ids[0]));
         engine.switch_tcp(ids[0], b.proxy.clone());
+        assert_eq!(engine.relay_stats()[&ids[0]].connected, 0);
+        assert_eq!(engine.relay_stats()[&ids[1]].connected, 1);
         assert_eq!(engine.child.id(), pid);
         assert!(engine.alive());
         assert_eq!(engine.relays[&ids[0]].addr, first_addr);
@@ -339,6 +398,7 @@ mod tests {
         assert_eq!(byte(&mut unchanged).await, b'x');
         let mut fresh = connect(&engine.relays[&ids[0]]).await;
         assert_eq!(byte(&mut fresh).await, b'B');
+        assert_eq!(engine.relay_stats()[&ids[0]].connected, 1);
         engine.stop().unwrap();
     }
 }
