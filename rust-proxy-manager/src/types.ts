@@ -42,6 +42,7 @@ export interface Snapshot {
   relay_stats: Record<string, { connected: number; failed: number }>;
   engine_error: string | null;
   local_running: string[];
+  direct_ports: Record<string, number>;
 }
 export interface Check {
   ip: string;

@@ -32,6 +32,9 @@ function App() {
   const [edit, setEdit] = useState<Edit | null>(null);
   const [checks, setChecks] = useState<Record<string, Check>>({});
   const cfg = snapshot?.config ?? empty;
+  const editingProxy = edit?.kind === "proxies" && cfg.proxies.some(p => p.id === edit.value.id);
+  const directProfiles = snapshot?.running.filter(run => !cfg.profiles.some(p => p.id === run.id)) ?? [];
+  const directPorts = Object.entries(snapshot?.direct_ports ?? {});
   const locked = !!snapshot?.engine_running || !!snapshot?.running.length;
   useEffect(() => {
     let mounted = true;
@@ -110,7 +113,7 @@ function App() {
     const proxy_id = cfg.proxies[0]?.id ?? "";
     if (tab === "local_proxies") {
       let port = 10801;
-      while (cfg.local_proxies.some(p => p.port === port) && port < 65535) port++;
+      while ((cfg.local_proxies.some(p => p.port === port) || directPorts.some(([, p]) => p === port)) && port < 65535) port++;
       setEdit({ kind: "local_proxies", value: { id, name: "", port, proxy_id } });
     }
     if (tab === "proxies")
@@ -157,7 +160,13 @@ function App() {
         : [...items, value];
     if (edit.kind === "proxies") {
       const v = edit.value;
-      void save({ ...cfg, proxies: upsert(cfg.proxies, v) }, true);
+      if (editingProxy) {
+        void act(async () => {
+          const result = await api.editProxy(v);
+          clearCheck(v.id);
+          return result;
+        }, true);
+      } else void save({ ...cfg, proxies: upsert(cfg.proxies, v) }, true);
     }
     if (edit.kind === "profiles")
       void save({ ...cfg, profiles: upsert(cfg.profiles, edit.value) }, true);
@@ -173,11 +182,35 @@ function App() {
     const impact = !active ? "Chỉ xóa quy tắc đã lưu." : otherActive
       ? "RouteLab sẽ khởi động lại engine. Các ứng dụng khác có thể bị gián đoạn hoặc kết nối trực tiếp trong lúc chuyển."
       : "Đây là quy tắc cuối đang bật. RouteLab sẽ tự dừng engine.";
-    if (window.confirm(`Gỡ proxy RouteLab cho mọi cửa sổ của ${rule.executable}?\n\n${impact} Proxy vẫn còn trong danh sách.`)) {
+    const effect = active ? "Mọi cửa sổ của ứng dụng sẽ dùng lại kết nối mạng mặc định. " : "";
+    if (window.confirm(`Xóa quy tắc định tuyến cho ${rule.executable}?\n\n${effect}${impact}\n\nProxy vẫn được giữ trong Danh sách proxy.`)) {
       void act(() => api.removeApplicationProxy(rule));
     }
   }
-  function remove(kind: "proxies" | "profiles" | "local_proxies", id: string) {
+  function deleteProxy(proxy: Proxy) {
+    const rules = cfg.rules.filter(r => r.proxy_id === proxy.id);
+    const profiles = cfg.profiles.filter(p => p.proxy_id === proxy.id);
+    const ports = cfg.local_proxies.filter(p => p.proxy_id === proxy.id);
+    const impact = [`Xóa proxy “${proxy.name}” (${proxy.host}:${proxy.port})?`];
+    if (rules.length) impact.push("Xóa quy tắc của " + rules.map(r => r.executable.split(/[\\/]/).pop()).join(", ") + ".");
+    if (profiles.length) impact.push("Xóa cấu hình profile " + profiles.map(p => p.name).join(", ") + ". Dữ liệu trên ổ đĩa được giữ lại.");
+    if (ports.length) impact.push("Xóa cấu hình cổng bot " + ports.map(p => p.port).join(", ") + ".");
+    if (rules.length || profiles.length || ports.length) impact.push("Các kết nối mới của ứng dụng liên quan sẽ dùng mạng mặc định.");
+    if (profiles.some(p => snapshot?.running.some(b => b.id === p.id)) || ports.some(p => snapshot?.local_running.includes(p.id))) {
+      impact.push("Profile và cổng bot đang chạy sẽ kết nối trực tiếp qua cổng tạm đến khi dừng hoặc thoát RouteLab.");
+    }
+    if (snapshot?.engine_running && rules.some(r => r.enabled)) {
+      impact.push(cfg.rules.some(r => r.enabled && r.proxy_id !== proxy.id)
+        ? "Engine sẽ khởi động lại. Các ứng dụng khác có thể tạm kết nối trực tiếp."
+        : "RouteLab sẽ tự dừng engine.");
+    }
+    if (window.confirm(impact.join("\n\n"))) void act(async () => {
+      const result = await api.deleteProxy(proxy.id);
+      clearCheck(proxy.id);
+      return result;
+    });
+  }
+  function remove(kind: "profiles" | "local_proxies", id: string) {
     if (
       !window.confirm(
         "Xóa cấu hình đã chọn? Dữ liệu Chrome trên ổ đĩa sẽ được giữ lại.",
@@ -187,15 +220,18 @@ function App() {
     const next = { ...cfg, [kind]: cfg[kind].filter((x) => x.id !== id) };
     void save(next);
   }
-  async function check(id: string) {
-    if (busy) return;
-    setBusy(true);
-    setError("");
+  function clearCheck(id: string) {
     setChecks((old) => {
       const n = { ...old };
       delete n[id];
       return n;
     });
+  }
+  async function check(id: string) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    clearCheck(id);
     try {
       const result = await api.check(id);
       setChecks((old) => ({ ...old, [id]: result }));
@@ -267,7 +303,7 @@ function App() {
             <span>Profile hoạt động</span>
             <strong>
               {snapshot?.running.length ?? 0}
-              <small> / {cfg.profiles.length}</small>
+              <small> / {cfg.profiles.length + directProfiles.length}</small>
             </strong>
           </article>
           <article>
@@ -317,6 +353,10 @@ function App() {
                 ＋ Thêm mới
               </button>
             </div>
+            {tab === "local_proxies" && directPorts.map(([id, port]) => <div className="notice inline" key={id}>
+              Cổng tạm 127.0.0.1:{port} đang dùng mạng mặc định.{" "}
+              <button disabled={busy} onClick={() => void act(() => api.stopLocalProxy(id))}>Tắt cổng</button>
+            </div>)}
             {tab === "local_proxies" && <BotProxies
               config={cfg}
               running={snapshot?.local_running ?? []}
@@ -338,6 +378,10 @@ function App() {
                     </tr>
                   </thead>
                   <tbody>
+                    {directProfiles.map(run => <tr key={run.id}>
+                      <td>Phiên tạm · PID {run.pid}</td><td>Mạng mặc định</td><td>Đang chạy</td>
+                      <td><button disabled={busy} onClick={() => void act(() => api.stopProfile(run.id))}>Dừng</button></td>
+                    </tr>)}
                     {cfg.profiles.map((p) => {
                       const run = snapshot?.running.find((r) => r.id === p.id);
                       return (
@@ -389,7 +433,7 @@ function App() {
                     })}
                   </tbody>
                 </table>
-                {!cfg.profiles.length && (
+                {!cfg.profiles.length && !directProfiles.length && (
                   <div className="empty">
                     <div>◫</div>
                     <b>Chưa có browser profile</b>
@@ -446,7 +490,7 @@ function App() {
                               Kiểm tra
                             </button>
                             <button
-                              disabled={busy || locked}
+                              disabled={busy}
                               onClick={() =>
                                 setEdit({
                                   kind: "proxies",
@@ -457,8 +501,8 @@ function App() {
                               Sửa
                             </button>
                             <button
-                              disabled={busy || locked}
-                              onClick={() => remove("proxies", p.id)}
+                              disabled={busy}
+                              onClick={() => deleteProxy(p)}
                             >
                               Xóa
                             </button>
@@ -524,7 +568,7 @@ function App() {
                                 disabled={busy}
                                 onClick={() => removeApplicationProxy(r)}
                               >
-                                {snapshot?.engine_running && r.enabled ? "Dùng IP mặc định" : "Xóa"}
+                                Xóa
                               </button>
                             </div>
                           </td>
@@ -710,6 +754,10 @@ function App() {
                   Phải nhập lại password sau khi mở lại RouteLab. Bỏ trống sẽ
                   giữ password cũ trong phiên nếu endpoint không đổi.
                 </small>
+                {editingProxy && edit.value.protocol === "http_connect" && cfg.rules.some(r => r.proxy_id === edit.value.id && r.udp) &&
+                  <small>HTTP CONNECT chỉ hỗ trợ TCP. Khi lưu, các quy tắc dùng proxy này sẽ chuyển sang TCP.</small>}
+                {editingProxy && snapshot?.engine_running && cfg.rules.some(r => r.enabled && r.proxy_id === edit.value.id) &&
+                  <small>Đổi kết nối có thể khiến engine khởi động lại. Trong lúc đó, ứng dụng có thể tạm dùng mạng trực tiếp.</small>}
               </>
             )}
             {edit.kind === "profiles" && (
@@ -851,10 +899,10 @@ function App() {
               </button>
               <button
                 className="primary"
-                disabled={busy || locked}
+                disabled={busy || (locked && !editingProxy)}
                 type="submit"
               >
-                Lưu cấu hình
+                {editingProxy ? (busy ? "Đang cập nhật…" : "Lưu và cập nhật") : "Lưu cấu hình"}
               </button>
             </div>
           </form>

@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Config, Rule, Snapshot, Check, UpdateStatus, ApplicationList, ProcessIdentity, ApplicationProxyResult, EngineSetupStatus } from "./types";
+import type { Config, Proxy, Rule, Snapshot, Check, UpdateStatus, ApplicationList, ProcessIdentity, ApplicationProxyResult, EngineSetupStatus } from "./types";
 export const api = {
   engineSetupStatus: () => invoke<EngineSetupStatus>("engine_setup_status"),
   installEngine: () => invoke<EngineSetupStatus>("install_engine"),
   runningApplications: () => invoke<ApplicationList>("running_applications"),
   removeApplicationProxy: (rule: Rule) => invoke<Snapshot>("remove_application_proxy", { rule }),
+  deleteProxy: (id: string) => invoke<Snapshot>("delete_proxy", { id }),
+  editProxy: (proxy: Proxy) => invoke<Snapshot>("edit_proxy", { proxy }),
   applyApplicationProxy: (application: ProcessIdentity, proxyId: string, allowRestart: boolean) =>
     invoke<ApplicationProxyResult>("apply_application_proxy", { application, proxyId, allowRestart }),
   runInBackground: () => invoke<void>("run_in_background"),

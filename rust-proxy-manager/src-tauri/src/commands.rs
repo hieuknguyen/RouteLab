@@ -2,7 +2,7 @@ use crate::{
     applications::{self, ApplicationList, ProcessIdentity},
     browser::Browser,
     local_proxy::LocalProxies,
-    model::{is_browser, Config, Rule},
+    model::{is_browser, Config, Protocol, Proxy, Rule},
     proxy::checker::{self, Check},
     routing::Engine,
     store::Store,
@@ -130,6 +130,7 @@ pub struct Snapshot {
     browser_ipv6: HashSet<Uuid>,
     engine_error: Option<String>,
     local_running: Vec<Uuid>,
+    direct_ports: HashMap<Uuid, u16>,
 }
 impl Data {
     fn browser_routing_active(&self) -> bool {
@@ -195,6 +196,7 @@ impl Data {
                 .unwrap_or_default(),
             engine_error,
             local_running: self.local_proxies.active(),
+            direct_ports: self.local_proxies.direct_ports(),
         }
     }
 }
@@ -403,30 +405,84 @@ async fn remove_rule(state: &AppState, rule: Rule) -> Result<Snapshot, String> {
         .position(|r| r == &rule)
         .ok_or("Quy tắc đã thay đổi hoặc đã được xóa. Hãy kiểm tra lại danh sách.")?;
     candidate.rules.remove(index);
+    commit_removal(&mut data, &state.store, candidate, prior_error).await
+}
+
+#[tauri::command]
+pub async fn delete_proxy(id: Uuid, state: State<'_, AppState>) -> Result<Snapshot, String> {
+    delete_saved_proxy(&state, id).await
+}
+
+async fn delete_saved_proxy(state: &AppState, id: Uuid) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    let prior_error = data.refresh();
+    data.config.proxy(id)?;
+    let mut candidate = data.config.clone();
+    candidate.proxies.retain(|p| p.id != id);
+    candidate.profiles.retain(|p| p.proxy_id != id);
+    candidate.local_proxies.retain(|p| p.proxy_id != id);
+    candidate.rules.retain(|r| r.proxy_id != id);
+    commit_removal(&mut data, &state.store, candidate, prior_error).await
+}
+
+async fn commit_removal(
+    data: &mut Data,
+    store: &Store,
+    candidate: Config,
+    prior_error: Option<String>,
+) -> Result<Snapshot, String> {
     candidate.validate()?;
-    if !rule.enabled || data.engine.is_none() {
-        state.store.save(&candidate)?;
+    let previous = data.config.clone();
+    let reload = data.engine.is_some()
+        && previous
+            .rules
+            .iter()
+            .any(|r| r.enabled && !candidate.rules.iter().any(|next| next.id == r.id));
+    if reload {
+        let old_ipv6 = data.engine.as_ref().map(|e| e.browser_ipv6.clone());
+        let next_ipv6 = if candidate.rules.iter().any(|r| r.enabled) {
+            Engine::validate_start(&candidate)?;
+            let mut verified = old_ipv6.clone().unwrap_or_default();
+            verified.retain(|id| candidate.rules.iter().any(|r| r.enabled && r.id == *id));
+            Some(verified)
+        } else {
+            None
+        };
+        replace_routes(data, store, candidate, old_ipv6, next_ipv6).await?;
+    } else {
+        store.save(&candidate)?;
         data.config = candidate;
-        let mut snapshot = data.snapshot();
-        snapshot.engine_error = snapshot.engine_error.or(prior_error);
-        return Ok(snapshot);
     }
 
-    let old_ipv6 = data.engine.as_ref().map(|e| e.browser_ipv6.clone());
-    let next_ipv6 = if candidate.rules.iter().any(|r| r.enabled) {
-        Engine::validate_start(&candidate)?;
-        let mut verified = old_ipv6.clone().unwrap_or_default();
-        verified.remove(&rule.id);
-        Some(verified)
+    // Clients launched with a fixed local SOCKS endpoint still need that
+    // endpoint for their current session. No direct sessions are persisted.
+    for proxy in previous
+        .proxies
+        .iter()
+        .filter(|p| !data.config.proxies.iter().any(|next| next.id == p.id))
+    {
+        data.local_proxies.detach_proxy(proxy.id);
+        for profile in previous.profiles.iter().filter(|p| p.proxy_id == proxy.id) {
+            if let Some(browser) = data.browsers.get(&profile.id) {
+                browser.relay.use_direct();
+            }
+        }
+    }
+    if reload {
+        refresh_routed_browsers(data, &previous).await
     } else {
-        None
-    };
-    replace_routes(&mut data, &state.store, candidate, old_ipv6, next_ipv6).await?;
+        let mut snapshot = data.snapshot();
+        snapshot.engine_error = snapshot.engine_error.or(prior_error);
+        Ok(snapshot)
+    }
+}
 
+async fn refresh_routed_browsers(data: &mut Data, previous: &Config) -> Result<Snapshot, String> {
     // Refresh only browsers affected by the transition, including ones that
     // could have opened direct connections while the engine was restarting.
     let mut warnings = Vec::new();
-    for app in std::iter::once(&rule).chain(data.config.rules.iter().filter(|r| r.enabled)) {
+    for app in previous.rules.iter().filter(|r| r.enabled) {
         if is_browser(&app.executable) {
             if let Err(error) = crate::browser_network::reconnect(&app.executable).await {
                 warnings.push(error);
@@ -435,8 +491,124 @@ async fn remove_rule(state: &AppState, rule: Rule) -> Result<Snapshot, String> {
     }
     let mut snapshot = data.snapshot();
     if !warnings.is_empty() && snapshot.engine_error.is_none() {
-        snapshot.engine_error = Some(format!("Đã gỡ quy tắc. {}", warnings.join(" ")));
+        snapshot.engine_error = Some(format!("Đã lưu thay đổi. {}", warnings.join(" ")));
     }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn edit_proxy(proxy: Proxy, state: State<'_, AppState>) -> Result<Snapshot, String> {
+    edit_saved_proxy(&state, proxy).await
+}
+
+async fn edit_saved_proxy(state: &AppState, mut proxy: Proxy) -> Result<Snapshot, String> {
+    let mut data = state.data.lock().await;
+    data.ensure_available()?;
+    let prior_error = data.refresh();
+    let previous = data.config.clone();
+    let old = previous.proxy(proxy.id)?;
+    if proxy.password.is_empty()
+        && proxy.username == old.username
+        && proxy.host == old.host
+        && proxy.port == old.port
+        && proxy.protocol == old.protocol
+    {
+        proxy.password.clone_from(&old.password);
+    }
+    let changed = !proxy.same_connection(old);
+    let mut candidate = previous.clone();
+    let entry = candidate
+        .proxies
+        .iter_mut()
+        .find(|p| p.id == proxy.id)
+        .ok_or("Proxy không tồn tại")?;
+    *entry = proxy.clone();
+    if proxy.protocol == Protocol::HttpConnect {
+        for rule in candidate
+            .rules
+            .iter_mut()
+            .filter(|r| r.proxy_id == proxy.id)
+        {
+            rule.udp = false;
+        }
+    }
+    candidate.validate()?;
+    data.local_proxies.validate_change(&candidate)?;
+    let rules: Vec<_> = previous
+        .rules
+        .iter()
+        .filter(|r| data.engine.is_some() && r.enabled && r.proxy_id == proxy.id)
+        .collect();
+    let profiles: Vec<_> = previous
+        .profiles
+        .iter()
+        .filter(|p| p.proxy_id == proxy.id && data.browsers.contains_key(&p.id))
+        .collect();
+    let ports = data.local_proxies.active();
+    let live_port = previous
+        .local_proxies
+        .iter()
+        .any(|p| p.proxy_id == proxy.id && ports.contains(&p.id));
+    if changed && (live_port || !profiles.is_empty() || !rules.is_empty()) {
+        checker::check(proxy.clone())
+            .await
+            .map_err(|e| format!("Chưa đổi proxy. {e}"))?;
+    }
+    let ipv6 = changed
+        && rules.iter().any(|r| {
+            is_browser(&r.executable) && (!r.udp || proxy.protocol == Protocol::HttpConnect)
+        })
+        && checker::browser_ipv6(proxy.clone()).await;
+    let reload = changed
+        && data.engine.as_ref().is_some_and(|engine| {
+            rules
+                .iter()
+                .any(|r| r.udp || !engine.can_switch_tcp(r.id, ipv6 && is_browser(&r.executable)))
+        });
+    if reload {
+        Engine::validate_start(&candidate)?;
+        let old_ipv6 = data.engine.as_ref().map(|e| e.browser_ipv6.clone());
+        let mut next = old_ipv6.clone().unwrap_or_default();
+        for r in &rules {
+            if ipv6
+                && is_browser(&r.executable)
+                && (!r.udp || proxy.protocol == Protocol::HttpConnect)
+            {
+                next.insert(r.id);
+            } else {
+                next.remove(&r.id);
+            }
+        }
+        replace_routes(&mut data, &state.store, candidate, old_ipv6, Some(next)).await?;
+    } else {
+        state.store.save(&candidate)?;
+        data.config = candidate;
+        if changed {
+            if let Some(engine) = &data.engine {
+                for r in rules {
+                    engine.switch_tcp(r.id, proxy.clone());
+                }
+            }
+        }
+    }
+    if changed {
+        for profile in profiles {
+            if let Some(browser) = data.browsers.get(&profile.id) {
+                browser.relay.replace_proxy(proxy.clone());
+            }
+        }
+        let Data {
+            local_proxies,
+            config,
+            ..
+        } = &mut *data;
+        local_proxies.apply_config(config);
+    }
+    if reload {
+        return refresh_routed_browsers(&mut data, &previous).await;
+    }
+    let mut snapshot = data.snapshot();
+    snapshot.engine_error = snapshot.engine_error.or(prior_error);
     Ok(snapshot)
 }
 #[tauri::command]

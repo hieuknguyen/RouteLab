@@ -109,7 +109,7 @@ export function RunningApplications({ snapshot, busy, apply, removeProxy }: {
         {rule?.udp && <p>Áp dụng tại đây sẽ chuyển quy tắc này từ TCP + UDP sang chỉ TCP.</p>}
         <div className="actions">
           <button className="primary" disabled={busy || loading || !selected || !chosenProxy || !list?.elevated || !config.engine_path} onClick={() => void submit()}>{busy ? "Đang xử lý…" : "Áp dụng proxy cho ứng dụng"}</button>
-          {rule && <button disabled={busy || loading} onClick={() => removeProxy(rule)}>{snapshot.engine_running && rule.enabled ? "Dùng IP mặc định" : "Xóa quy tắc"}</button>}
+          {rule && <button disabled={busy || loading} onClick={() => removeProxy(rule)}>Xóa quy tắc</button>}
         </div>
         <p className="app-hint">RouteLab kiểm tra proxy trước khi áp dụng. Khi đổi proxy trình duyệt, các kết nối mạng cũ được làm mới tự động; tải xuống hoặc tác vụ mạng đang chạy có thể bị gián đoạn. Tải lại trang kiểm tra IP sau khi hoàn tất. Dừng engine sẽ gỡ quy tắc UDP tạm.</p>
         {snapshot.engine_running && rule && message && <div className="app-success" role="status">{message}</div>}

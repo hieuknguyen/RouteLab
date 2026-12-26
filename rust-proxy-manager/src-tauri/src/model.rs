@@ -52,6 +52,14 @@ pub struct Config {
     pub local_proxies: Vec<LocalProxy>,
 }
 impl Proxy {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.protocol == other.protocol
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.password == other.password
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty()
             || self.port == 0

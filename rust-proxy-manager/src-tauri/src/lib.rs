@@ -49,6 +49,8 @@ pub fn run() {
             commands::running_applications,
             commands::apply_application_proxy,
             commands::remove_application_proxy,
+            commands::delete_proxy,
+            commands::edit_proxy,
             commands::save_config,
             commands::check_proxy,
             commands::start_local_proxy,

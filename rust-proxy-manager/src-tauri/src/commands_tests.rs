@@ -40,6 +40,140 @@ fn cleanup(root: PathBuf) {
 }
 
 #[tokio::test]
+async fn deleting_proxy_removes_only_its_bindings_and_keeps_live_bot_connected_directly() {
+    let (root, state, bot, port) = fixture().await;
+    let mut data = state.data.lock().await;
+    let id = data.config.proxies[0].id;
+    let mut other = data.config.proxies[0].clone();
+    other.id = Uuid::new_v4();
+    data.config.proxies.push(other.clone());
+    for proxy_id in [id, other.id] {
+        data.config.profiles.push(crate::model::Profile {
+            id: Uuid::new_v4(),
+            name: "profile".into(),
+            executable: root.join("chrome.exe").to_string_lossy().into_owned(),
+            proxy_id,
+        });
+        data.config.rules.push(Rule {
+            id: Uuid::new_v4(),
+            proxy_id,
+            executable: root
+                .join(format!("{proxy_id}.exe"))
+                .to_string_lossy()
+                .into_owned(),
+            enabled: proxy_id == id,
+            udp: false,
+        });
+    }
+    let config = data.config.clone();
+    data.local_proxies.start(&config, bot).await.unwrap();
+    drop(data);
+    let snapshot = delete_saved_proxy(&state, id).await.unwrap();
+    assert_eq!(snapshot.direct_ports[&bot], port);
+    let saved = state.store.load().unwrap();
+    assert!(saved.local_proxies.is_empty());
+    assert!(saved.proxies == vec![other.clone()]);
+    assert_eq!(saved.rules.len(), 1);
+    assert_eq!(saved.rules[0].proxy_id, other.id);
+    assert_eq!(saved.profiles.len(), 1);
+    assert_eq!(saved.profiles[0].proxy_id, other.id);
+    let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut local = other;
+    local.port = port;
+    let mut client = timeout(
+        Duration::from_secs(4),
+        crate::proxy::upstream::connect(
+            &local,
+            "127.0.0.1",
+            destination.local_addr().unwrap().port(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut peer, _) = destination.accept().await.unwrap();
+    peer.write_all(b"D").await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        b'D'
+    );
+    let mut data = state.data.lock().await;
+    data.local_proxies.validate_change(&saved).unwrap();
+    data.local_proxies.stop(bot).await;
+    assert!(data.snapshot().direct_ports.is_empty());
+    cleanup(root);
+}
+
+#[tokio::test]
+async fn live_proxy_edit_retains_secret_only_for_the_same_endpoint_and_rejects_bad_upstream() {
+    let (root, state, bot, _) = fixture().await;
+    let mut data = state.data.lock().await;
+    data.config.proxies[0].username = "fixture".into();
+    data.config.proxies[0].password = "session".into();
+    let config = data.config.clone();
+    data.local_proxies.start(&config, bot).await.unwrap();
+    drop(data);
+    let mut proxy = config.proxies[0].clone();
+    proxy.name = "renamed".into();
+    proxy.password.clear();
+    let result = edit_saved_proxy(&state, proxy.clone()).await.unwrap();
+    assert_eq!(result.config.proxies[0].password, "session");
+    assert_eq!(result.local_running, vec![bot]);
+    let rejecting = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    proxy.port = rejecting.local_addr().unwrap().port();
+    assert!(edit_saved_proxy(&state, proxy.clone()).await.is_err());
+    proxy.password = "new".into();
+    let server = tokio::spawn(async move {
+        drop(rejecting.accept().await.unwrap());
+    });
+    assert!(
+        timeout(Duration::from_secs(5), edit_saved_proxy(&state, proxy))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = state.store.load().unwrap();
+    assert_eq!(saved.proxies[0].name, "renamed");
+    assert_eq!(saved.proxies[0].port, config.proxies[0].port);
+    let mut data = state.data.lock().await;
+    assert_eq!(data.config.proxies[0].password, "session");
+    assert_eq!(data.local_proxies.active(), vec![bot]);
+    data.local_proxies.stop(bot).await;
+    cleanup(root);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn deleting_proxy_clears_all_its_active_engine_rules_in_one_save() {
+    let (root, state, _, _) = fixture().await;
+    let mut data = state.data.lock().await;
+    let proxy_id = data.config.proxies[0].id;
+    for name in ["first.exe", "second.exe"] {
+        data.config.rules.push(Rule {
+            id: Uuid::new_v4(),
+            executable: root.join(name).to_string_lossy().into_owned(),
+            proxy_id,
+            enabled: true,
+            udp: name == "second.exe",
+        });
+    }
+    data.engine = Some(Engine::test_process());
+    drop(data);
+    let snapshot = delete_saved_proxy(&state, proxy_id).await.unwrap();
+    assert!(!snapshot.engine_running);
+    assert!(snapshot.config.rules.is_empty());
+    assert!(state.store.load().unwrap().proxies.is_empty());
+    cleanup(root);
+}
+
+#[tokio::test]
 async fn offline_removal_preserves_shared_proxy_and_rejects_stale_selection() {
     let (root, state, bot_id, _) = fixture().await;
     let mut data = state.data.lock().await;

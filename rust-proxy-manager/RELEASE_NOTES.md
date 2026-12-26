@@ -1,3 +1,9 @@
+RouteLab 0.1.13
+
+- Danh sách proxy cho phép sửa và xóa khi đang chạy. Khi đổi kết nối đang dùng, RouteLab thử proxy mới trước khi lưu. Đổi sang HTTP CONNECT sẽ chuyển các quy tắc liên quan sang TCP.
+- Xóa proxy sẽ xóa các quy tắc, cấu hình profile và cổng bot gắn với proxy đó. Dữ liệu trình duyệt trên ổ đĩa được giữ lại. Profile và cổng đang mở dùng mạng mặc định qua cổng tạm đến khi dừng hoặc thoát RouteLab.
+- Nút Xóa trong Định tuyến ứng dụng chỉ xóa quy tắc của ứng dụng đó. Nếu engine phải khởi động lại, các kết nối khác có thể tạm đi trực tiếp.
+
 RouteLab 0.1.12
 
 - Chọn Dùng IP mặc định trong Ứng dụng đang mở hoặc Định tuyến ứng dụng để gỡ quy tắc của một ứng dụng, giữ lại proxy đã lưu.

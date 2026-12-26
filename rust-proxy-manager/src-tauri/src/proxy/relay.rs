@@ -24,11 +24,13 @@ struct Traffic {
     failed: AtomicU64,
 }
 struct Target {
-    proxy: Proxy,
+    // None is explicit direct mode after the user deletes an active proxy.
+    // A connection failure must never trigger this mode.
+    proxy: Option<Proxy>,
     traffic: Traffic,
 }
 impl Target {
-    fn new(proxy: Proxy) -> Arc<Self> {
+    fn new(proxy: Option<Proxy>) -> Arc<Self> {
         Arc::new(Self {
             proxy,
             traffic: Traffic::default(),
@@ -61,7 +63,7 @@ impl Relay {
             .await
             .map_err(|e| format!("Không mở được cổng 127.0.0.1:{port}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let (proxy, mut updates) = watch::channel(Target::new(proxy));
+        let (proxy, mut updates) = watch::channel(Target::new(Some(proxy)));
         let task = tokio::spawn(async move {
             let permits = Arc::new(Semaphore::new(128));
             let mut jobs = JoinSet::new();
@@ -86,7 +88,10 @@ impl Relay {
         Ok(Self { addr, task, proxy })
     }
     pub(crate) fn replace_proxy(&self, proxy: Proxy) {
-        self.proxy.send_replace(Target::new(proxy));
+        self.proxy.send_replace(Target::new(Some(proxy)));
+    }
+    pub(crate) fn use_direct(&self) {
+        self.proxy.send_replace(Target::new(None));
     }
     pub fn stats(&self) -> RelayStats {
         let target = self.proxy.borrow();
@@ -103,7 +108,7 @@ impl Relay {
         let _ = (&mut self.task).await;
     }
 }
-async fn negotiate(client: &mut TcpStream, p: &Proxy) -> io::Result<TcpStream> {
+async fn negotiate(client: &mut TcpStream, p: Option<&Proxy>) -> io::Result<TcpStream> {
     let version = client.read_u8().await?;
     let n = client.read_u8().await? as usize;
     if version != 5 {
@@ -123,7 +128,17 @@ async fn negotiate(client: &mut TcpStream, p: &Proxy) -> io::Result<TcpStream> {
         return Err(invalid("Only CONNECT supported"));
     }
     let (host, port) = read_address(client, h[3]).await?;
-    let upstream = match connect(p, &host, port).await {
+    let connection = match p {
+        Some(proxy) => connect(proxy, &host, port).await,
+        None => {
+            crate::proxy::upstream::address(&host, port)?;
+            if port == 0 {
+                return Err(invalid("Invalid port"));
+            }
+            TcpStream::connect((host.as_str(), port)).await
+        }
+    };
+    let upstream = match connection {
         Ok(s) => s,
         Err(e) => {
             client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -136,7 +151,7 @@ async fn negotiate(client: &mut TcpStream, p: &Proxy) -> io::Result<TcpStream> {
 async fn handle(mut client: TcpStream, target: Arc<Target>) -> io::Result<()> {
     let result = tokio::time::timeout(
         Duration::from_secs(20),
-        negotiate(&mut client, &target.proxy),
+        negotiate(&mut client, target.proxy.as_ref()),
     )
     .await
     .map_err(|_| invalid("Handshake timed out"))
