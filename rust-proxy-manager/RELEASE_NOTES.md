@@ -1,3 +1,8 @@
+RouteLab 0.1.11
+
+- Sửa lỗi báo đang dùng bản mới nhất khi bộ nhớ đệm vẫn trỏ đến bản GitHub cũ. Mỗi lần kiểm tra tự động hoặc bấm Kiểm tra cập nhật đều yêu cầu thông tin mới.
+- Giữ nguyên bước xác minh chữ ký và phiên bản bộ cài trước khi cho phép cập nhật.
+
 RouteLab 0.1.10
 
 - Sửa trường hợp Edge, Chrome hoặc Brave báo ERR_CONNECTION_RESET khi proxy từ chối đích IPv6. RouteLab thử kết nối IPv6 qua proxy trước khi bật IPv6 cho quy tắc trình duyệt TCP.

@@ -7,6 +7,18 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+// A cached /releases/latest/ redirect can point at the previous release.
+// Vary the metadata request only. Keep artifact URLs and verification intact.
+fn fresh_endpoints(config: &serde_json::Value) -> tauri_plugin_updater::Result<Vec<tauri::Url>> {
+    let mut endpoints: Vec<tauri::Url> = serde_json::from_value(config["endpoints"].clone())?;
+    for endpoint in &mut endpoints {
+        endpoint
+            .query_pairs_mut()
+            .append_pair("check", &uuid::Uuid::new_v4().to_string());
+    }
+    Ok(endpoints)
+}
+
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -109,8 +121,15 @@ impl AppUpdater {
 
     async fn fetch(&self, app: &AppHandle) -> tauri_plugin_updater::Result<()> {
         let handle = app.clone();
+        let config = app
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .ok_or(tauri_plugin_updater::Error::EmptyEndpoints)?;
         let updater = app
             .updater_builder()
+            .endpoints(fresh_endpoints(config)?)?
             .timeout(Duration::from_secs(120))
             .on_before_exit(move || {
                 tauri::async_runtime::block_on(handle.state::<AppState>().shutdown());
@@ -214,4 +233,39 @@ pub async fn check_updates(
 #[tauri::command]
 pub async fn install_update(app: AppHandle, updater: State<'_, AppUpdater>) -> Result<(), String> {
     updater.install(&app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_check_gets_a_fresh_manifest_url_without_mutating_the_config() {
+        let app: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let config = &app["plugins"]["updater"];
+        let original = config["endpoints"][0].as_str().unwrap();
+        let first = fresh_endpoints(config).unwrap();
+        let second = fresh_endpoints(config).unwrap();
+        assert_ne!(first, second);
+        for mut url in first.into_iter().chain(second) {
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.query_pairs().filter(|(k, _)| k == "check").count(), 1);
+            url.set_query(None);
+            assert_eq!(url.as_str(), original);
+        }
+        assert_eq!(config["requireSignedVersion"], true);
+    }
+
+    #[test]
+    fn preserves_existing_queries_and_rejects_invalid_urls() {
+        let config =
+            serde_json::json!({"endpoints":["https://example.org/latest.json?channel=stable"]});
+        let urls = fresh_endpoints(&config).unwrap();
+        assert!(urls[0]
+            .query()
+            .unwrap()
+            .starts_with("channel=stable&check="));
+        assert!(fresh_endpoints(&serde_json::json!({"endpoints":["invalid"]})).is_err());
+    }
 }
